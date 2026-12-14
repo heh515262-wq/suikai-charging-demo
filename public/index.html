@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>穗充网联 · 广州公共充电与清分平台 Demo</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Top Studio Control Bar -->
+  <header class="studio-topbar">
+    <div class="studio-brand">
+      <span class="brand-logo" aria-hidden="true">⚡</span>
+      <div>
+        <div class="brand-title">穗充网联 · 广州公共充电与统一清分平台</div>
+        <div class="brand-sub">交互原型 Demo · 支持四角色登录权限隔离与双端实时联动</div>
+      </div>
+    </div>
+
+    <div class="view-switcher" role="tablist" aria-label="视图模式切换">
+      <button type="button" class="view-btn active" data-view="split">双端同屏联动</button>
+      <button type="button" class="view-btn" data-view="customer">仅看车主端</button>
+      <button type="button" class="view-btn" data-view="enterprise">仅看企业后台</button>
+    </div>
+
+    <div class="studio-actions">
+      <span class="sync-indicator" id="sync-indicator">
+        <span class="sync-dot"></span>实时同步正常
+      </span>
+      <button type="button" class="btn-ghost-sm" id="btn-reset-demo" title="恢复初始演示场站与账本数据">重置演示数据</button>
+    </div>
+  </header>
+
+  <!-- Main Dual-Screen Workspace -->
+  <main class="studio-stage view-mode-split" id="studio-stage">
+
+    <!-- ================= LEFT: C-END CUSTOMER MOBILE APP ================= -->
+    <section class="customer-column" id="customer-column" aria-label="车主移动端小程序">
+      <div class="phone-frame">
+        <div class="phone-notch-bar">
+          <span class="phone-time" id="phone-clock">14:30</span>
+          <span class="phone-pill">穗充网联小程序</span>
+          <span class="phone-signal">5G · 广州</span>
+        </div>
+
+        <!-- Mobile Top Header -->
+        <div class="c-header">
+          <div class="c-loc">
+            <span class="loc-dot"></span>
+            <span>广州市 · 全城找桩</span>
+          </div>
+          <button type="button" class="c-user-chip" id="btn-c-auth">
+            <span id="c-user-label">车主登录</span>
+          </button>
+        </div>
+
+        <!-- Sticky Active Charging / Queueing Banner -->
+        <div class="c-sticky-status hidden" id="c-sticky-status"></div>
+
+        <!-- Mobile Scrollable Body -->
+        <div class="c-body" id="c-body">
+          <!-- TAB 1: Map & Station Finder -->
+          <div class="c-tab-pane active" id="c-pane-find">
+            <!-- Interactive Guangzhou Vector Map -->
+            <div class="map-card" id="map-card">
+              <div class="map-toolbar">
+                <div class="map-legend">
+                  <span class="leg-item"><i class="dot-green"></i>空闲直充</span>
+                  <span class="leg-item"><i class="dot-amber"></i>满桩排队</span>
+                </div>
+                <div class="map-zoom-btns">
+                  <button type="button" id="map-zoom-in" title="放大地图">+</button>
+                  <button type="button" id="map-zoom-out" title="缩小地图">−</button>
+                  <button type="button" id="map-zoom-reset" title="复位视野">复位</button>
+                </div>
+              </div>
+
+              <div class="map-viewport" id="map-viewport">
+                <svg id="gz-map-svg" viewBox="0 0 420 260" xmlns="http://www.w3.org/2000/svg" aria-label="广州市充电站点位地图">
+                  <defs>
+                    <linearGradient id="riverGrad" x1="0" y1="0" x2="1" y2="1">
+                      <stop offset="0%" stop-color="#BAE6FD" />
+                      <stop offset="100%" stop-color="#7DD3FC" />
+                    </linearGradient>
+                    <pattern id="gridPat" width="28" height="28" patternUnits="userSpaceOnUse">
+                      <path d="M 28 0 L 0 0 0 28" fill="none" stroke="#E2E8F0" stroke-width="0.7" />
+                    </pattern>
+                  </defs>
+                  <g id="map-pan-group">
+                    <!-- Base urban canvas -->
+                    <rect x="-120" y="-120" width="660" height="500" fill="#F8FAFC" />
+                    <rect x="-120" y="-120" width="660" height="500" fill="url(#gridPat)" />
+                    <!-- Park / Green zones -->
+                    <ellipse cx="145" cy="36" rx="45" ry="20" fill="#ECFDF5" opacity="0.9" />
+                    <ellipse cx="265" cy="82" rx="26" ry="15" fill="#ECFDF5" opacity="0.85" />
+                    <ellipse cx="320" cy="150" rx="34" ry="14" fill="#ECFDF5" opacity="0.75" />
+                    <!-- Pearl River (珠江前航道与后航道) -->
+                    <path d="M -30 112 Q 70 118, 140 132 T 265 130 Q 335 128, 450 142" fill="none" stroke="url(#riverGrad)" stroke-width="14" stroke-linecap="round" />
+                    <path d="M 85 124 Q 145 176, 240 174 T 395 162" fill="none" stroke="url(#riverGrad)" stroke-width="10" stroke-linecap="round" />
+                    <!-- Major Guangzhou Arterial Roads -->
+                    <path d="M 218 -30 L 218 280" fill="none" stroke="#CBD5E1" stroke-width="3" />
+                    <path d="M 118 -20 L 145 270" fill="none" stroke="#E2E8F0" stroke-width="2.2" />
+                    <path d="M 20 96 L 400 96" fill="none" stroke="#CBD5E1" stroke-width="2.6" />
+                    <path d="M 50 150 L 390 148" fill="none" stroke="#E2E8F0" stroke-width="2" />
+                    <ellipse cx="215" cy="115" rx="135" ry="78" fill="none" stroke="#CBD5E1" stroke-width="1.8" stroke-dasharray="5,4" />
+                    <!-- District Labels -->
+                    <text x="34" y="38" class="map-district-lbl">白云区</text>
+                    <text x="342" y="62" class="map-district-lbl">天河区</text>
+                    <text x="22" y="99" class="map-district-lbl">越秀 / 荔湾</text>
+                    <text x="190" y="163" class="map-district-lbl">海珠区</text>
+                    <text x="346" y="118" class="map-district-lbl">琶洲片区</text>
+                    <text x="186" y="224" class="map-district-lbl">番禺区</text>
+                    <text x="378" y="137" class="map-river-lbl">珠江</text>
+                    <!-- Dynamic Station Pins Layer -->
+                    <g id="map-pins-layer"></g>
+                  </g>
+                </svg>
+              </div>
+
+              <div class="map-summary-strip" id="map-summary-strip">
+                <span>全城 <strong>--</strong> 站</span>
+                <span class="sep">|</span>
+                <span>闲置 <strong class="txt-green">--</strong> 枪</span>
+                <span class="sep">|</span>
+                <span>排队中 <strong class="txt-amber">--</strong> 车</span>
+              </div>
+            </div>
+
+            <!-- Search & Quick Filter Bar -->
+            <div class="c-search-box">
+              <input type="search" id="c-search-input" placeholder="搜索场站名、商圈或行政区（如：天河、琶洲）" />
+            </div>
+            <div class="c-filter-pills" id="c-filter-pills">
+              <button type="button" class="pill-btn active" data-filter="all">全部场站</button>
+              <button type="button" class="pill-btn" data-filter="no_queue">免排队有空桩</button>
+              <button type="button" class="pill-btn" data-filter="low_price">低价优先</button>
+              <button type="button" class="pill-btn" data-filter="free_parking">免费停车</button>
+            </div>
+
+            <!-- Station Cards List -->
+            <div class="c-station-list" id="c-station-list"></div>
+          </div>
+
+          <!-- TAB 2: Active Charging & Queue Panel -->
+          <div class="c-tab-pane" id="c-pane-active">
+            <div id="c-active-container"></div>
+          </div>
+
+          <!-- TAB 3: My Orders & Account -->
+          <div class="c-tab-pane" id="c-pane-orders">
+            <div id="c-orders-container"></div>
+          </div>
+        </div>
+
+        <!-- Mobile Bottom Tab Bar -->
+        <nav class="c-tabbar" aria-label="车主端底部导航">
+          <button type="button" class="c-tab-item active" data-ctab="find">
+            <span class="tab-ico">🗺️</span>
+            <span>找桩地图</span>
+          </button>
+          <button type="button" class="c-tab-item" data-ctab="active">
+            <span class="tab-ico">⚡</span>
+            <span>排队/充电</span>
+            <span class="tab-dot hidden" id="c-active-dot"></span>
+          </button>
+          <button type="button" class="c-tab-item" data-ctab="orders">
+            <span class="tab-ico">🧾</span>
+            <span>账单/账号</span>
+          </button>
+        </nav>
+
+        <!-- Slide-up Station Detail Drawer (inside phone frame) -->
+        <div class="c-drawer-backdrop hidden" id="c-station-drawer">
+          <div class="c-drawer-sheet">
+            <div class="c-drawer-handle"></div>
+            <div id="c-station-drawer-body"></div>
+          </div>
+        </div>
+
+        <!-- Slide-up Customer Login / Switcher Sheet (inside phone frame) -->
+        <div class="c-drawer-backdrop hidden" id="c-login-drawer">
+          <div class="c-drawer-sheet">
+            <div class="c-drawer-header">
+              <h3>新能源车主登录</h3>
+              <button type="button" class="btn-close" id="btn-close-c-login">✕</button>
+            </div>
+            <p class="sheet-desc">客户门户仅限车主账号登录，与商家及总控后台权限物理隔离。</p>
+            <form id="c-login-form" class="login-form-compact">
+              <label>
+                <span>手机号码</span>
+                <input type="text" id="c-login-user" value="13800138821" autocomplete="username" required />
+              </label>
+              <label>
+                <span>登录密码</span>
+                <input type="password" id="c-login-pass" value="123456" autocomplete="current-password" required />
+              </label>
+              <div class="form-error hidden" id="c-login-error"></div>
+              <button type="submit" class="btn-primary-full">登录车主端</button>
+            </form>
+            <div class="quick-accounts">
+              <div class="qa-title">一键切换测试车主（可测多车排队）：</div>
+              <div class="qa-grid">
+                <button type="button" class="qa-chip" data-cuser="13800138821" data-cpass="123456">
+                  <strong>陈先生 · 粤A·D88621</strong>
+                  <span>13800138821</span>
+                </button>
+                <button type="button" class="qa-chip" data-cuser="13900139902" data-cpass="123456">
+                  <strong>林女士 · 粤A·F30928</strong>
+                  <span>13900139902</span>
+                </button>
+              </div>
+            </div>
+            <div id="c-logout-area" class="hidden" style="margin-top:12px;">
+              <button type="button" class="btn-danger-outline-full" id="btn-c-logout">退出当前车主账号</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Settlement Receipt Modal (inside phone frame) -->
+        <div class="c-drawer-backdrop hidden" id="c-receipt-modal">
+          <div class="c-drawer-sheet">
+            <div id="c-receipt-body"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= RIGHT: B/P-END ENTERPRISE PORTAL ================= -->
+    <section class="enterprise-column" id="enterprise-column" aria-label="企业运营与清分管理门户">
+
+      <!-- STATE A: ENTERPRISE ROLE-SEGREGATED LOGIN GATE -->
+      <div class="ent-login-screen" id="ent-login-screen">
+        <div class="ent-login-card">
+          <div class="ent-login-header">
+            <span class="ent-badge">企业级多租户 RBAC 鉴权门户</span>
+            <h2>穗充网联 · 运营与资金清分后台登录</h2>
+            <p>通过账号凭证严格区分 <strong>平台总控</strong>、<strong>分站商家</strong> 与 <strong>驻站运维</strong> 三类管理权限（车主账号禁止登入后台）。</p>
+          </div>
+
+          <form id="ent-login-form" class="ent-form">
+            <div class="ent-field">
+              <label for="ent-username">企业管理账号</label>
+              <input type="text" id="ent-username" value="hq_admin" placeholder="请输入企业工号或商户账号" required />
+            </div>
+            <div class="ent-field">
+              <label for="ent-password">登录密码</label>
+              <input type="password" id="ent-password" value="admin123" placeholder="请输入密码" required />
+            </div>
+            <div class="form-error hidden" id="ent-login-error"></div>
+            <button type="submit" class="btn-ent-submit">验证身份并进入工作台</button>
+          </form>
+
+          <div class="ent-role-presets">
+            <div class="preset-heading">选择演示角色快速填入并登录（体验不同角色的数据与菜单隔离）：</div>
+            <div class="preset-cards">
+              <button type="button" class="role-preset-card" data-euser="hq_admin" data-epass="admin123">
+                <div class="rp-top">
+                  <span class="rp-tag tag-hq">平台总控</span>
+                  <code>hq_admin</code>
+                </div>
+                <div class="rp-name">穗充网联平台总控中心</div>
+                <div class="rp-desc">管辖全网 7 座场站 · 统一资金清分母户 · 审批商家提现 · 全局调价与工单督办</div>
+              </button>
+
+              <button type="button" class="role-preset-card" data-euser="gz_merchant" data-epass="merch123">
+                <div class="rp-top">
+                  <span class="rp-tag tag-mch">分站商家 A</span>
+                  <code>gz_merchant</code>
+                </div>
+                <div class="rp-name">广州天河智充运营有限公司</div>
+                <div class="rp-desc">多租户隔离：仅可见名下 3 座天河场站、独立分账子账本与发起提现，不可见他站数据</div>
+              </button>
+
+              <button type="button" class="role-preset-card" data-euser="panyu_merchant" data-epass="merch123">
+                <div class="rp-top">
+                  <span class="rp-tag tag-mch">分站商家 B</span>
+                  <code>panyu_merchant</code>
+                </div>
+                <div class="rp-name">广州江南番禺新能源合作商</div>
+                <div class="rp-desc">多租户隔离：仅可见名下 4 座海珠/白云/番禺场站与本商户分账余额</div>
+              </button>
+
+              <button type="button" class="role-preset-card" data-euser="site_ops" data-epass="ops123">
+                <div class="rp-top">
+                  <span class="rp-tag tag-ops">驻站运维</span>
+                  <code>site_ops</code>
+                </div>
+                <div class="rp-name">张工 · 广州城区巡检运维班组</div>
+                <div class="rp-desc">管桩不见钱：可故障锁枪/恢复、接单办结维修工单；后台彻底屏蔽资金账本与营收金额</div>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- STATE B: AUTHENTICATED ENTERPRISE WORKSPACE -->
+      <div class="ent-workspace hidden" id="ent-workspace">
+        <div class="ent-topbar">
+          <div class="ent-org-info">
+            <span class="rp-tag" id="ent-role-badge">平台总控</span>
+            <div>
+              <h2 class="ent-org-title" id="ent-org-title">穗充网联平台总控中心</h2>
+              <div class="ent-scope-note" id="ent-scope-note">权限范围说明</div>
+            </div>
+          </div>
+          <div class="ent-user-actions">
+            <span class="ent-user-name" id="ent-user-name">林总控</span>
+            <button type="button" class="btn-outline-sm" id="btn-ent-refresh">刷新数据</button>
+            <button type="button" class="btn-logout-sm" id="btn-ent-logout">退出 / 切换角色</button>
+          </div>
+        </div>
+
+        <!-- Role-Adaptive KPI Row -->
+        <div class="ent-kpi-grid" id="ent-kpi-grid"></div>
+
+        <!-- Role-Adaptive Sub-Navigation Tabs -->
+        <div class="ent-nav-tabs" id="ent-nav-tabs"></div>
+
+        <!-- Dynamic Tab Content Container -->
+        <div class="ent-content-area" id="ent-content-area"></div>
+      </div>
+
+      <!-- Enterprise Modal for Price Edit / Fault Lock / Work Order Note -->
+      <div class="ent-modal-backdrop hidden" id="ent-modal">
+        <div class="ent-modal-card" id="ent-modal-body"></div>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- Global Toast Notification -->
+  <div class="toast-container" id="toast-container" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

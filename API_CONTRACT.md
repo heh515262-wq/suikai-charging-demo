@@ -51,7 +51,7 @@
   {
     "summary": {
       "stationCount": 7,
-      "totalFreeGuns": 24,
+      "totalFreeGuns": 23,
       "totalGuns": 50,
       "queuingStationCount": 3,
       "totalQueuingCars": 9
@@ -185,4 +185,5 @@
   - 输入：`{"decision": "approve" | "reject"}`（仅能审批 `"pending"` 提现单）。`"approve"` 将提现单置为 `"approved"` 并累加商家 `totalSettled`；`"reject"` 将提现单置为 `"rejected"` 并将金额退回商家 `availableBalance`。
 
 - `POST /api/demo/reset`
-  - 重置内存状态回初始种子数据（保留或清空临时会话均可，推荐保留当前已登录 token 映射以便演示一键重置业务数据而不踢出登录），返回 `{"reset": true}`。
+  - 权限：**仅允许 `hq_admin`**（未登录返回 `401`，`customer`、`merchant`、`ops` 返回 `403 FORBIDDEN`）。
+  - 重置内存状态回初始种子数据（保留当前已登录 token 映射以便总控演示一键重置业务数据而不踢出登录），返回 `{"reset": true}`。
