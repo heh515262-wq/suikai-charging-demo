@@ -43,6 +43,9 @@
     // Enterprise state
     entActiveTab: "stations", // "stations" | "ledger" | "workorders"
     entDashboard: null,
+    custLoginSeq: 0,
+    entLoginSeq: 0,
+    wdSubmitting: false,
   };
 
   // ---------------- Utility Helpers ----------------
@@ -706,6 +709,7 @@
   }
 
   async function doCustomerLogin(username, password) {
+    const seq = ++state.custLoginSeq;
     const errEl = document.getElementById("c-login-error");
     if (errEl) errEl.classList.add("hidden");
     try {
@@ -713,6 +717,7 @@
         method: "POST",
         body: { portal: "customer", username, password },
       });
+      if (seq !== state.custLoginSeq) return;
       state.customerToken = data.token;
       state.customerUser = data.user;
       sessionStorage.setItem(STORAGE_CUST_TOKEN, data.token);
@@ -776,20 +781,23 @@
   }
 
   async function handleStopCharging(orderId) {
-    if (!state.customerToken || !orderId) return;
+    const reqToken = state.customerToken;
+    if (!reqToken || !orderId) return;
     try {
       const data = await apiRequest(`/api/orders/${encodeURIComponent(orderId)}/stop`, {
         method: "POST",
-        token: state.customerToken,
+        token: reqToken,
         body: {},
       });
+      if (state.customerToken !== reqToken) return;
       state.customerActiveOrder = null;
       state.lastActiveOrderId = null;
       await refreshAll();
+      if (state.customerToken !== reqToken) return;
       openReceiptModal(data.order);
       showToast("充电结束，未用完预付款已自动原路退回，清分流水已入账！");
     } catch (err) {
-      showToast(err.message, true);
+      if (state.customerToken === reqToken) showToast(err.message, true);
     }
   }
 
@@ -1164,6 +1172,7 @@
 
   // ---------------- Enterprise Portal Auth & RBAC Workspace ----------------
   async function doEnterpriseLogin(username, password) {
+    const seq = ++state.entLoginSeq;
     const errEl = document.getElementById("ent-login-error");
     if (errEl) errEl.classList.add("hidden");
     try {
@@ -1171,6 +1180,7 @@
         method: "POST",
         body: { portal: "enterprise", username, password },
       });
+      if (seq !== state.entLoginSeq) return;
       state.enterpriseToken = data.token;
       state.enterpriseUser = data.user;
       state.entDashboard = null;
@@ -1652,6 +1662,10 @@
     if (wdForm) {
       wdForm.addEventListener("submit", async (e) => {
         e.preventDefault();
+        if (state.wdSubmitting) return;
+        state.wdSubmitting = true;
+        const submitBtn = wdForm.querySelector('button[type="submit"]');
+        if (submitBtn) submitBtn.disabled = true;
         const amt = Number(document.getElementById("input-wd-amount").value);
         try {
           await apiRequest("/api/enterprise/withdrawals", {
@@ -1664,6 +1678,9 @@
           showToast(`已提交 ¥${fmtMoney(amt)} 提现申请，可切换至「平台总控」账号进行审批`);
         } catch (err) {
           showToast(err.message, true);
+        } finally {
+          state.wdSubmitting = false;
+          if (submitBtn) submitBtn.disabled = false;
         }
       });
     }

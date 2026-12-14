@@ -40,7 +40,7 @@ def cutoff_kwh(order):
     prepaid = rmb_dec(order["prepayAmount"])
     unit_total = dec(order["elecPrice"]) + dec(order["servicePrice"])
     est_ticks = int((prepaid / unit_total) * 100) if unit_total > 0 else 80
-    ticks = max(80, est_ticks - 4)
+    ticks = max(80, est_ticks - 120)
     while True:
         kwh_val = Decimal(ticks) / Decimal(100)
         elec, service = fee_decimals(kwh_val, order["elecPrice"], order["servicePrice"])

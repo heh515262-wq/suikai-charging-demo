@@ -211,10 +211,13 @@ class State:
         if job is None:
             job = dict(woId=uuid4().hex, stationId=station["id"], stationName=station["name"],
                        gunId=gun["gunId"], gunLabel=gun["label"], status="pending",
-                       assignee=None, createdAt=stamp(), resolvedNote=None)
+                       assignee=None, createdAt=stamp(), resolvedNote=None,
+                       faultReason=reason, suggestAction=suggestion(reason))
             self.jobs.insert(0, job)
-        job.update(faultReason=reason, suggestAction=suggestion(reason))
-        gun.update(status="fault", faultReason=reason, currentSoc=None)
+            gun.update(status="fault", faultReason=reason, currentSoc=None)
+        elif job["status"] == "pending":
+            job.update(faultReason=reason, suggestAction=suggestion(reason))
+            gun.update(status="fault", faultReason=reason, currentSoc=None)
         return job
 
     @staticmethod
