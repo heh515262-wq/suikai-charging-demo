@@ -6,8 +6,6 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, ROUND_HALF_UP
 from http.client import HTTPConnection
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from urllib.parse import urlencode
 
@@ -165,9 +163,9 @@ class ApiTest(unittest.TestCase):
 
     def test_station_seed_and_summary(self):
         result = self.get("/api/stations")
-        self.assertEqual(result["summary"], dict(stationCount=7, totalFreeGuns=23, totalGuns=50,
-                                                 queuingStationCount=3, totalQueuingCars=9,
-                                                 totalLivePowerKw=3408.2, ratedCapacityKw=7270))
+        self.assertEqual(result["summary"], dict(stationCount=12, totalFreeGuns=42, totalGuns=86,
+                                                 queuingStationCount=4, totalQueuingCars=11,
+                                                 totalLivePowerKw=5621.2, ratedCapacityKw=12366))
         stations = result["stations"]
         keys = ("totalFastGuns", "freeFastGuns", "totalSlowGuns", "freeSlowGuns",
                 "chargingGuns", "faultGuns", "queueCount", "totalPrice", "statusTag")
@@ -175,7 +173,10 @@ class ApiTest(unittest.TestCase):
             (6, 4, 2, 2, 2, 0, 0, 1.10, "idle_ample"), (6, 0, 0, 0, 6, 0, 3, 1.40, "queuing"),
             (4, 0, 0, 0, 3, 1, 2, 1.12, "queuing"), (8, 6, 4, 3, 3, 0, 0, 0.78, "idle_ample"),
             (4, 1, 2, 1, 4, 0, 0, 1.07, "idle_tight"), (6, 0, 0, 0, 6, 0, 4, 0.98, "queuing"),
-            (6, 4, 2, 2, 1, 1, 0, 1.08, "idle_ample")])
+            (6, 4, 2, 2, 1, 1, 0, 1.08, "idle_ample"),
+            (6, 3, 2, 2, 2, 1, 0, 1.37, "idle_ample"), (4, 1, 2, 2, 2, 1, 0, 1.09, "idle_ample"),
+            (6, 0, 0, 0, 6, 0, 2, 1.06, "queuing"), (6, 4, 2, 2, 2, 0, 0, 0.78, "idle_ample"),
+            (6, 3, 2, 2, 3, 0, 0, 1.30, "idle_ample")])
         self.assertEqual([p["totalPrice"] for p in stations[0]["priceSchedule"]], [0.76, 1.1, 1.43, 1.69])
         self.assertEqual(stations[0]["guns"][0]["gunCode"], "4401060101")
         for station in stations:
@@ -188,9 +189,9 @@ class ApiTest(unittest.TestCase):
             data = self.get("/api/stations?" + urlencode(params))
             self.assertEqual(data["summary"]["stationCount"], len(data["stations"]))
             return [int(s["id"][-2:]) for s in data["stations"]]
-        self.assertEqual(ids(filter="no_queue"), [1, 4, 5, 7])
-        self.assertEqual(ids(filter="low_price"), [4, 6, 5, 7, 1, 3, 2])
-        self.assertEqual(ids(filter="free_parking"), [1, 2, 4, 5, 6, 7])
+        self.assertEqual(ids(filter="no_queue"), [1, 4, 5, 7, 8, 9, 11, 12])
+        self.assertEqual(ids(filter="low_price"), [4, 11, 6, 10, 5, 7, 9, 1, 3, 12, 8, 2])
+        self.assertEqual(ids(filter="free_parking"), [1, 2, 4, 5, 6, 7, 8, 9, 10, 11])
         self.assertEqual(ids(keyword="天河区", filter="free_parking"), [1, 2])
         self.assertEqual(ids(keyword="会展"), [4])
         self.assertEqual(ids(keyword="天河路299号"), [1])
@@ -199,11 +200,12 @@ class ApiTest(unittest.TestCase):
 
     def test_merchant_row_isolation(self):
         for who, mid, ids, other in (
-            (NORTH, "m_tianhe", {"st_01", "st_02", "st_03"}, "st_04"),
-            (SOUTH, "m_south", {"st_04", "st_05", "st_06", "st_07"}, "st_01"),
+            (NORTH, "m_tianhe", {"st_01", "st_02", "st_03", "st_08", "st_11"}, "st_04"),
+            (SOUTH, "m_south", {"st_04", "st_05", "st_06", "st_07", "st_09", "st_10", "st_12"}, "st_01"),
         ):
             data = self.get(DASH, who)
             self.assertEqual(data["roleView"], "merchant")
+            self.assertEqual(self.get("/api/auth/me", who)["user"]["stationIds"], sorted(ids))
             self.assertEqual({s["id"] for s in data["stations"]}, ids)
             self.assertTrue(all(w["stationId"] in ids for w in data["workOrders"]))
             ledger = data["clearingLedger"]
@@ -225,11 +227,12 @@ class ApiTest(unittest.TestCase):
         self.assertIsNone(data["clearingLedger"])
         self.assertEqual(set(data["metrics"]), {"stationCount", "totalGuns", "idleGuns", "chargingGuns",
                                                "faultGuns", "totalQueuingCars", "openWorkOrderCount",
+                                               "faultStationCount", "overloadStationCount",
                                                "totalLivePowerKw", "ratedCapacityKw", "loadPercent"})
-        self.assertEqual(len(data["stations"]), 7)
+        self.assertEqual(len(data["stations"]), 12)
         self.assertNotRegex(json.dumps([data["stations"], data["metrics"]], ensure_ascii=False).lower(),
                             "price|amount|fee|revenue|balance|ledger|settle|withdraw|¥|元|分账")
-        self.assertEqual({w["stationId"] for w in data["workOrders"]}, {"st_03", "st_07"})
+        self.assertEqual({w["stationId"] for w in data["workOrders"]}, {"st_03", "st_07", "st_08", "st_09"})
         for job in data["workOrders"]:
             self.assertEqual(job["status"], "pending")
             self.assertGreater(len(job["suggestAction"]), 12)
@@ -244,13 +247,13 @@ class ApiTest(unittest.TestCase):
         self.queue(expected=409)
         self.queue(sid="st_06", expected=409)
         self.assertEqual(self.queue(C2)["activeQueue"]["aheadCount"], 4)
-        self.assertEqual(self.get(DASH, OPS)["metrics"]["totalQueuingCars"], 11)
+        self.assertEqual(self.get(DASH, OPS)["metrics"]["totalQueuingCars"], 13)
         self.assertEqual(self.queue(action="cancel"), {"cancelled": True, "stationQueueCount": 4})
         self.assertIsNone(self.get(STATE, C1)["activeQueue"])
         self.assertEqual(self.get(STATE, C2)["activeQueue"]["aheadCount"], 3)
         self.queue(C2, action="cancel")
         self.assertEqual(self.station("st_02")["queueCount"], 3)
-        self.assertEqual(self.get("/api/stations")["summary"]["totalQueuingCars"], 9)
+        self.assertEqual(self.get("/api/stations")["summary"]["totalQueuingCars"], 11)
 
     def test_start_redeems_ticket_after_repair(self):
         self.queue(sid="st_03")
@@ -314,8 +317,8 @@ class ApiTest(unittest.TestCase):
         clock.return_value = 100
         order = self.start()
         self.assertEqual((order["kwh"], order["currentSoc"]), (0.8, 35))
-        self.assertEqual(self.get("/api/stations")["summary"]["totalFreeGuns"], 22)
-        self.assertEqual(self.get(DASH, OPS)["metrics"]["chargingGuns"], 26)
+        self.assertEqual(self.get("/api/stations")["summary"]["totalFreeGuns"], 41)
+        self.assertEqual(self.get(DASH, OPS)["metrics"]["chargingGuns"], 41)
         changed = self.post(PRICE.format("st_01"), NORTH, dict(elecPrice=0.81, servicePrice=0.42))
         self.assertEqual(changed["totalPrice"], 1.23)
         clock.return_value = 110
@@ -462,8 +465,8 @@ class ApiTest(unittest.TestCase):
             self.post(url, who, {"status": "fault", "reason": "急停触发"})
         self.assertEqual(self.station()["freeTotalGuns"], 5)
         data = self.get(DASH, OPS)
-        self.assertEqual(data["metrics"]["openWorkOrderCount"], 3)
-        self.assertEqual(data["metrics"]["faultGuns"], 3)
+        self.assertEqual(data["metrics"]["openWorkOrderCount"], 5)
+        self.assertEqual(data["metrics"]["faultGuns"], 5)
         job = next(w for w in data["workOrders"] if w["gunId"] == "st_01_g01")
         self.assertEqual(job["status"], "pending")
         self.start(expected=409)
@@ -495,7 +498,7 @@ class ApiTest(unittest.TestCase):
             self.post(GUN.format(gid), HQ, {"status": "fault"})
         station = self.station("st_05")
         self.assertEqual((station["statusTag"], station["estimatedWaitMinutes"]), ("queuing", 5))
-        self.assertEqual(self.get("/api/stations")["summary"]["queuingStationCount"], 4)
+        self.assertEqual(self.get("/api/stations")["summary"]["queuingStationCount"], 5)
         self.queue(sid="st_05")
         self.start(C2)
         self.post(WITHDRAW, SOUTH, {"amount": 1})
@@ -504,7 +507,7 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(self.get(STATE, C2)["orders"], [])
         metrics = self.get(DASH, HQ)["metrics"]
         self.assertEqual((metrics["idleGuns"], metrics["faultGuns"], metrics["totalQueuingCars"],
-                          metrics["pendingWithdrawalCount"]), (23, 2, 9, 1))
+                          metrics["pendingWithdrawalCount"]), (42, 4, 11, 1))
 
     def test_invalid_payloads_and_not_found(self):
         for body in (b"{", b"[]", b'{"amount":NaN}', b'{"amount":1e999}'):
@@ -572,7 +575,7 @@ class ApiTest(unittest.TestCase):
             self.assertEqual(data, dict(
                 stationId="st_01", stationName="天河体育中心超充站", district="天河区",
                 periodLabel="平段", elecPrice=0.72, servicePrice=0.38, totalPrice=1.1,
-                parkingRule="充电免停2小时", gun=self.station()["guns"][0]))
+                parkingRule="充电免停2小时", healthStatus="normal", gun=self.station()["guns"][0]))
         for code, status in (("st_03_g04", "fault"), ("st_01_g05", "charging"), ("4401060107", "idle")):
             self.assertEqual(self.get("/api/scan?code=" + code)["gun"]["status"], status)
         for query, error in (("", 400), ("?code=%20", 400), ("?code=404", 404), ("?code=14401060101", 404)):
@@ -777,14 +780,109 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(self.get(STATE, C1), initial)
         self.assertEqual(self.get("/api/auth/me", C1)["user"]["plateNumber"], "粤A·D88621")
 
-    def test_static_images(self):
-        for file in ("gz_cartoon_map.png", "gz_cartoon_map_rich.png"):
-            expected = (server.PUBLIC / "assets" / file).read_bytes()
-            for method in ("GET", "HEAD"):
-                status, headers, data = self.http(method, "/assets/" + file)
-                self.assertEqual((status, headers["Content-Type"]), (200, "image/png"))
-                self.assertEqual(int(headers["Content-Length"]), len(expected))
-                self.assertEqual(data, expected if method == "GET" else b"")
+    def test_health_priority_and_station_jobs(self):
+        stations = self.get("/api/stations")["stations"]
+        self.assertEqual(len({s["district"] for s in stations}), 7)
+        self.assertEqual([s["healthStatus"] for s in stations],
+                         "normal overload fault normal normal overload fault fault fault overload normal normal".split())
+        codes = {g["gunCode"] for s in stations for g in s["guns"]}
+        self.assertEqual(len(codes), 86)
+        for s in stations:
+            self.assertNotIn("openWorkOrderCount", s)
+            scan = self.get("/api/scan?code=" + s["guns"][0]["gunCode"])
+            self.assertEqual((scan["stationId"], scan["healthStatus"]), (s["id"], s["healthStatus"]))
+        for who, faults, overloads in ((HQ, 4, 3), (OPS, 4, 3), (NORTH, 2, 1), (SOUTH, 2, 2)):
+            dash = self.get(DASH, who)
+            m = dash["metrics"]
+            self.assertEqual((m["faultStationCount"], m["overloadStationCount"]), (faults, overloads))
+            self.assertEqual(m["openWorkOrderCount"], faults)
+            for s in dash["stations"]:
+                self.assertEqual(s["openWorkOrderCount"], s["faultGuns"])
+        self.post(GUN.format("st_08_g01"), OPS, dict(status="fault"))
+        dash = self.get(DASH, OPS)
+        self.assertEqual(dash["metrics"]["faultStationCount"], 4)
+        self.assertEqual(dash["stations"][7]["openWorkOrderCount"], 2)
+        self.post(GUN.format("st_03_g04"), OPS, dict(status="idle"))
+        self.assertEqual(self.station("st_03")["healthStatus"], "queuing")
+        self.assertEqual(self.get(DASH, OPS)["stations"][2]["openWorkOrderCount"], 0)
+
+    def test_health_load_boundary(self):
+        from backend.seed import make_stations
+        from backend.views import station_view
+        station = make_stations()["st_02"]
+        with patch("backend.views.power_summary") as summary:
+            summary.return_value = dict(loadPercent=79.9)
+            self.assertEqual(station_view(station)["healthStatus"], "queuing")
+            station["queueVehicles"].clear()
+            self.assertEqual(station_view(station)["healthStatus"], "queuing")
+            summary.return_value = dict(loadPercent=80.0)
+            self.assertEqual(station_view(station)["healthStatus"], "overload")
+            station["guns"][0].update(status="fault", currentSoc=None)
+            self.assertEqual(station_view(station)["healthStatus"], "fault")
+
+    def test_password_and_devices(self):
+        devices, password = "/api/auth/sessions", "/api/auth/password"
+        self.get(devices, expected=401)
+        self.post(password, expected=401)
+        self.post(devices + "/missing/revoke", expected=401)
+        def current(who):
+            rows = self.get(devices, who)["sessions"]
+            self.assertEqual(sum(s["current"] for s in rows), 1)
+            return next(s for s in rows if s["current"])
+        first = current(C1)
+        self.assertEqual(set(first), {"sessionId", "device", "location", "loginAt", "current"})
+        self.assertEqual((first["device"], first["location"]), ("Web 浏览器 · 广州", "中国 · 广州"))
+        self.assertNotEqual(first["sessionId"], self.tokens[C1])
+        for invalid in (None, 123456, "short", " " * 6, "a" * 33):
+            self.post(password, C1, dict(oldPassword="123456", newPassword=invalid), 400)
+        self.post(password, C1, dict(oldPassword="wrong", newPassword="abcdef"), 400)
+        self.assertEqual(self.post(password, C1, dict(oldPassword="123456", newPassword="abcdef")),
+                         {"updated": True})
+        self.login(C1, expected=401)
+        self.tokens["second"] = self.post("/api/auth/login", body=dict(
+            username=C1, portal="customer", password="abcdef", device="测试平板"))["token"]
+        second = current("second")
+        self.assertEqual(second["device"], "测试平板")
+        self.assertIn(dict(second, current=False), self.get(devices, C1)["sessions"])
+        url = devices + "/" + second["sessionId"] + "/revoke"
+        self.post(url, C2, expected=404)
+        self.assertEqual(self.post(url, C1), {"revoked": True})
+        self.get(STATE, "second", 401)
+        self.post(url, C1, expected=404)
+        self.post("/api/demo/reset", HQ)
+        self.login(C1)
+        self.assertEqual(current(C1), first)
+        self.post(devices + "/" + first["sessionId"] + "/revoke", C1)
+        self.get(STATE, C1, 401)
+
+    def test_extended_settings_atomic_validation(self):
+        initial = self.get(STATE, C1)["settings"]
+        self.assertEqual(initial, dict(plateNumber="粤A·D88621", vehicleModel="广汽埃安 AION V Plus",
+            batteryCapacityKwh=70, targetSoc=95, autoStopOnTargetSoc=True, defaultPayMode="wallet",
+            notifyOnQueue=True, notifyOnChargeDone=True, notifyOnPromo=False, passwordlessPay=True,
+            invoiceTitle="个人", invoiceTaxNo="", invoiceEmail="chen@example.com",
+            locationGranted=True, defaultMapStyle="standard"))
+        for key in (k for k in initial if type(initial[k]) is bool):
+            self.post(SETTINGS, C1, {key: 1}, 400)
+        for key, invalid in (("invoiceTitle", (" ", 42, "字"*65)), ("invoiceTaxNo", (None, "x"*33)),
+                             ("invoiceEmail", (False, "no-at")), ("defaultMapStyle", ("dark", []))):
+            for value in invalid:
+                self.post(SETTINGS, C1, {key: value, "targetSoc": 55}, 400)
+        self.assertEqual(self.get(STATE, C1)["settings"], initial)
+        changes = dict(invoiceTitle="字"*64, invoiceTaxNo="x"*32, invoiceEmail="", defaultMapStyle="muted",
+                       locationGranted=False, passwordlessPay=False, notifyOnChargeDone=False, notifyOnPromo=True)
+        self.post(SETTINGS, C1, changes)
+        self.tokens[C1] = self.login(C1)["token"]
+        self.assertEqual(self.get(STATE, C1)["settings"], dict(initial, **changes))
+        self.assertTrue(self.get(STATE, C2)["settings"]["locationGranted"])
+        self.post("/api/demo/reset", HQ)
+        self.assertEqual(self.get(STATE, C1)["settings"], initial)
+
+    def test_offline_map(self):
+        html = self.http("GET", "/")[2].decode()
+        self.assertIn('viewBox="0 0 800 560"', html)
+        for content in (html, self.http("GET", "/app.js")[2].decode(), self.http("GET", "/styles.css")[2].decode()):
+            self.assertNotIn("gz_cartoon_map", content)
         self.assertEqual(server.IMAGES, {
             ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
             ".webp": "image/webp", ".ico": "image/x-icon",

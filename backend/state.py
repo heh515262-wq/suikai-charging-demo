@@ -68,10 +68,12 @@ class State:
         self.reset()
 
     def reset(self):
+        self.passwords = {name: password for name, (password, _) in ACCOUNTS.items()}
         self.wallets = {uid: dict(balance=value, transactions=[]) for uid, value in BALANCES.items()}
-        self.settings = {u["id"]: customer_settings(u["plateNumber"])
+        self.settings = {u["id"]: customer_settings(u["plateNumber"], u["id"])
                          for _, u in ACCOUNTS.values() if u["role"] == "customer"}
-        for user in self.sessions.values():
+        for session in self.sessions.values():
+            user = session["user"]
             if user["role"] == "customer":
                 user["plateNumber"] = self.settings[user["id"]]["plateNumber"]
         self.stations = make_stations()
@@ -90,7 +92,7 @@ class State:
     def login(self, body):
         username = body.get("username")
         entry = ACCOUNTS.get(username) if isinstance(username, str) else None
-        if not entry or entry[0] != body.get("password"):
+        if not entry or self.passwords[username] != body.get("password"):
             raise ApiError(401, "账号或密码错误")
         user = dict(entry[1], username=username)
         if user["role"] == "customer":
@@ -101,8 +103,36 @@ class State:
         if (portal == "customer") != (user["role"] == "customer"):
             raise ApiError(403, "该账号不能登录此门户")
         token = uuid4().hex
-        self.sessions[token] = user
+        device = body.get("device", "Web 浏览器 · 广州")
+        if not isinstance(device, str):
+            raise ApiError(400, "设备名须为字符串")
+        self.sessions[token] = dict(user=user, sessionId=uuid4().hex,
+                                    device=device.strip() or "Web 浏览器 · 广州", loginAt=stamp())
         return dict(token=token, user=user)
+
+    def change_password(self, user, body):
+        name = user["username"]
+        if body.get("oldPassword") != self.passwords[name]:
+            raise ApiError(400, "旧密码不正确")
+        password = body.get("newPassword")
+        if not isinstance(password, str) or not password.strip() or not 6 <= len(password) <= 32:
+            raise ApiError(400, "新密码须为 6 至 32 位且不能全为空白")
+        self.passwords[name] = password
+        return {"updated": True}
+
+    def devices(self, user, token):
+        return {"sessions": [
+            dict(sessionId=s["sessionId"], device=s["device"], location="中国 · 广州",
+                 loginAt=s["loginAt"], current=key == token)
+            for key, s in self.sessions.items() if s["user"]["id"] == user["id"]
+        ]}
+
+    def revoke(self, user, session_id):
+        for key, session in self.sessions.items():
+            if session["user"]["id"] == user["id"] and session["sessionId"] == session_id:
+                del self.sessions[key]
+                return {"revoked": True}
+        raise ApiError(404, "未找到指定登录设备")
 
     def station(self, sid):
         if sid not in self.stations:
@@ -120,6 +150,7 @@ class State:
                         keys = ("district", "periodLabel", "elecPrice", "servicePrice",
                                 "totalPrice", "parkingRule")
                         return dict(stationId=station["id"], stationName=station["name"],
+                                    healthStatus=station_view(station)["healthStatus"],
                                     gun=gun_view(gun), **{k: station[k] for k in keys})
         raise ApiError(404, "未找到对应的充电枪")
 
@@ -150,7 +181,18 @@ class State:
             raise ApiError(400, "电池容量须在 20 至 200 度之间")
         if settings["defaultPayMode"] not in ("prepay", "wallet"):
             raise ApiError(400, "扣费方式无效")
-        if any(type(settings[k]) is not bool for k in ("autoStopOnTargetSoc", "notifyOnQueue")):
+        if settings["defaultMapStyle"] not in ("standard", "muted"):
+            raise ApiError(400, "地图图层无效")
+        title, tax, email = (settings[k] for k in ("invoiceTitle", "invoiceTaxNo", "invoiceEmail"))
+        if not isinstance(title, str) or not title.strip() or len(title) > 64:
+            raise ApiError(400, "发票抬头须为 1 至 64 个字符")
+        if not isinstance(tax, str) or len(tax) > 32:
+            raise ApiError(400, "税号须为不超过 32 个字符的文本")
+        if not isinstance(email, str) or (email and "@" not in email):
+            raise ApiError(400, "发票邮箱格式无效")
+        switches = ("autoStopOnTargetSoc", "notifyOnQueue", "notifyOnChargeDone",
+                    "notifyOnPromo", "passwordlessPay", "locationGranted")
+        if any(type(settings[k]) is not bool for k in switches):
             raise ApiError(400, "开关值必须是布尔值")
         if uid in self.tickets and settings["plateNumber"] != user["plateNumber"]:
             raise ApiError(409, "排队期间不能修改车牌")
@@ -161,8 +203,8 @@ class State:
             raise ApiError(409, "该车牌已在排队队列中")
         self.settings[uid] = settings
         for session in self.sessions.values():
-            if session["id"] == uid:
-                session["plateNumber"] = settings["plateNumber"]
+            if session["user"]["id"] == uid:
+                session["user"]["plateNumber"] = settings["plateNumber"]
         if uid in self.active:
             self.active[uid][0].update(targetSoc=soc, autoStopOnTargetSoc=settings["autoStopOnTargetSoc"])
             self.advance(uid)

@@ -17,9 +17,10 @@ ACCOUNTS = {
     "hq_admin": ("admin123", account("u_hq_1", "hq_admin", "林总控", "穗充网联平台总控中心",
                                     stations=["*"])),
     "gz_merchant": ("merch123", account("u_mch_1", "merchant", "周站主", MERCHANTS["m_tianhe"],
-                                       merchant="m_tianhe", stations=["st_01", "st_02", "st_03"])),
+                                       merchant="m_tianhe", stations=["st_01", "st_02", "st_03", "st_08", "st_11"])),
     "panyu_merchant": ("merch123", account("u_mch_2", "merchant", "梁站主", MERCHANTS["m_south"],
-                                          merchant="m_south", stations=["st_04", "st_05", "st_06", "st_07"])),
+                                          merchant="m_south", stations=["st_04", "st_05", "st_06", "st_07",
+                                                                        "st_09", "st_10", "st_12"])),
     "site_ops": ("ops123", account("u_ops_1", "ops", "张工（驻站运维）", "广州城区巡检运维班组",
                                   stations=["*"])),
 }
@@ -27,9 +28,13 @@ ACCOUNTS = {
 BALANCES = {"u_cust_1": 128.50, "u_cust_2": 86.00}
 
 
-def customer_settings(plate):
+def customer_settings(plate, uid):
     return dict(plateNumber=plate, vehicleModel="广汽埃安 AION V Plus", batteryCapacityKwh=70,
-                targetSoc=95, autoStopOnTargetSoc=True, notifyOnQueue=True, defaultPayMode="wallet")
+                targetSoc=95, autoStopOnTargetSoc=True, defaultPayMode="wallet",
+                notifyOnQueue=True, notifyOnChargeDone=True, notifyOnPromo=False,
+                passwordlessPay=True, invoiceTitle="个人", invoiceTaxNo="",
+                invoiceEmail="chen@example.com" if uid == "u_cust_1" else "lin@example.com",
+                locationGranted=True, defaultMapStyle="standard")
 
 
 # 枪口按编号排列，I 空闲、C 在充、F 故障。队列按到站顺序排列。
@@ -55,9 +60,27 @@ STATIONS = [
     ("st_07", "m_south", "番禺万博中心地下快充站", "番禺区", "汉溪大道东万博中心地下停车场",
      15.2, 23.0058, 113.3396, "IIIICF", "II", (),
      "平段", 0.72, 0.36, True, "充电免停2小时"),
+    ("st_08", "m_tianhe", "越秀北京路智慧超充站", "越秀区", "北京路步行街停车场",
+     5.2, 23.1251, 113.2688, "IIICCF", "II", (),
+     "高峰", 0.95, 0.42, True, "充电免停2小时"),
+    ("st_09", "m_south", "荔湾永庆坊西关公共快充站", "荔湾区", "恩宁路永庆坊停车场",
+     7.9, 23.1152, 113.2412, "ICCF", "II", (),
+     "平段", 0.72, 0.37, True, "充电免停2小时"),
+    ("st_10", "m_south", "白云国际机场南航快充枢纽", "白云区", "机场大道南停车场",
+     18.6, 23.2385, 113.2980, "CCCCCC", "", ("粤A·D90315", "粤A·F44821"),
+     "平段", 0.72, 0.34, True, "充电免停2小时"),
+    ("st_11", "m_tianhe", "黄埔科学城光储超充站", "黄埔区", "科学大道科学城停车场",
+     12.8, 23.1662, 113.4385, "IIIICC", "II", (),
+     "低谷特惠", 0.45, 0.33, True, "充电免停2小时"),
+    ("st_12", "m_south", "番禺广州南站西广场超充站", "番禺区", "广州南站西广场停车场",
+     17.4, 22.9892, 113.2695, "IIICCC", "II", (),
+     "高峰", 0.92, 0.38, False, "停车场按标准收费"),
 ]
 
-DISTRICT_CODES = {"天河区": "440106", "海珠区": "440105", "白云区": "440111", "番禺区": "440113"}
+FAULTS = {"st_03": "枪头锁扣异常", "st_07": "急停触发", "st_08": "绝缘监测告警",
+          "st_09": "直流模块通信中断"}
+DISTRICT_CODES = {"天河区": "440106", "海珠区": "440105", "白云区": "440111", "番禺区": "440113",
+                  "越秀区": "440104", "荔湾区": "440103", "黄埔区": "440112"}
 PERIODS = [
     ("低谷", "00:00-08:00", 0.38),
     ("平段", "08:00-10:00 / 12:00-14:00 / 19:00-24:00", 0.72),
@@ -85,9 +108,7 @@ def make_stations():
         for i, code in enumerate(fast + slow, 1):
             dc = i <= len(fast)
             status = {"I": "idle", "C": "charging", "F": "fault"}[code]
-            reason = None
-            if status == "fault":
-                reason = "枪头锁扣异常" if sid == "st_03" else "急停触发"
+            reason = FAULTS[sid] if status == "fault" else None
             guns.append(dict(
                 gunId=f"{sid}_g{i:02}", gunCode=f"{DISTRICT_CODES[district]}{sid[-2:]}{i:02}",
                 label=f"{i:02}号{'直流' if dc else '交流'}A枪", type="fast" if dc else "slow",

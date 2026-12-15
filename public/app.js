@@ -8,6 +8,18 @@ const escapeHtml = v => String(v ?? "").replace(/[&<>"']/g, c => ({
 const money = n => "¥" + n.toFixed(2);
 const kw = n => n.toFixed(1) + " kW";
 const icons = {
+  parking:"M7 21V3h7a6 6 0 1 1 0 12H7",
+  plus:"M4 12h16M12 4v16",minus:"M4 12h16",
+  expand:"M3 9V3h6m6 0h6v6M3 15v6h6m6 0h6v-6",
+  collapse:"M9 3v6H3m12-6v6h6M9 21v-6H3m12 6v-6h6",
+  settings:"M3 6h8m4 0h6M3 18h3m4 0h11M3 12h13m4 0h1M11 4h4v4h-4ZM6 16h4v4H6Zm10-6h4v4h-4Z",
+  lock:"M5 10h14v11H5ZM8 10V7a4 4 0 0 1 8 0v3m-4 4v3",
+  bell:"M4 17h16l-2-4V9a6 6 0 0 0-12 0v4Zm6 3q2 3 4 0",
+  devices:"M14 17H2V4h17v4M6 21h6m-3-4v4m6-10h7v11h-7Z",
+  logout:"M10 3H4v18h6M10 12h12l-5-5m5 5-5 5",
+  back:"M20 12H4l7-7m-7 7 7 7",check:"m4 12 5 5L20 6",
+  alert:"M12 3 2 21h20ZM12 10v4m0 3v.3",
+  receipt:"M5 3h14v18l-4-2-3 2-3-2-4 2ZM9 8h6m-6 5h6",
   bolt: "M14 2 4 14h7l-1 8 10-13h-7Z",
   scan: "M3 8V3h5m8 0h5v5m0 8v5h-5m-8 0H3v-5m0-4h18",
   battery: "M20 9V6H2v12h18V9m3 1v4M12 8l-4 5h5l-3 3",
@@ -30,8 +42,17 @@ const icons = {
 const icon = name => `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="${icons[name]}"/></svg>`;
 $$("[data-icon]").forEach(el => el.innerHTML = icon(el.dataset.icon));
 const tag = (text, color = "") => `<span class="tag ${color}">${text}</span>`;
+const actionIcons = {
+  account:"user",loginGun:"user",logout:"logout",close:"close",dismiss:"close",home:"refresh",locate:"focus",
+  scan:"scan",identify:"plug",station:"pin",settings:"settings",transactions:"receipt",receipt:"receipt",
+  join:"plus",cancel:"close",stop:"battery",fault:"wrench",topup:"plus",clear:"refresh",password:"lock",
+  revoke:"logout",diagnose:"wrench",unlock:"check",accept:"check",resolve:"wrench",price:"settings",
+  withdraw:"wallet",approve:"check",reject:"close",health:"grid"
+};
+const tabIcons = {map:"map",stations:"shop",power:"bolt",jobs:"wrench",ledger:"wallet"};
 const button = (action, label, value = "", style = "") =>
-  `<button type="button" data-do="${action}" data-value="${escapeHtml(value)}" class="${style}">${label}</button>`;
+  `<button type="button" data-do="${action}" data-value="${escapeHtml(value)}" class="${style}">${label.startsWith("<i>") || label.startsWith("<svg") ? "" :
+    icon(action === "tab" ? tabIcons[value] : actionIcons[action] || action)}${label}</button>`;
 const line = (label, value) => `<div class="between"><span>${label}</span><strong>${value}</strong></div>`;
 const empty = msg => `<div class="empty">${msg}</div>`;
 const table = (headers, rows) => `<div class="table-wrap"><table><thead><tr>${headers.map(t => `<th>${t}</th>`).join("")}</tr></thead>
@@ -46,7 +67,7 @@ function portal(name, key, path, tab) {
     user: null, data: null, seq: 0, busy: false, reading: false};
 }
 const car = portal("customer", "suichong_demo_cust_token", "/api/customer/state", "find");
-const ent = portal("enterprise", "suichong_demo_ent_token", "/api/enterprise/dashboard", "stations");
+const ent = portal("enterprise", "suichong_demo_ent_token", "/api/enterprise/dashboard", "map");
 const presets = {
   customer: [["13800138821", "123456", "陈先生", "user"], ["13900139902", "123456", "林女士", "user"]],
   enterprise: [["hq_admin", "admin123", "平台总控", "grid"], ["site_ops", "ops123", "驻站运维", "wrench"],
@@ -75,7 +96,7 @@ function sheet(p, id, title, content) {
   p.dialog = id;
   const el = $(".sheet", p.root);
   el.innerHTML = `<header class="between"><h3>${title}</h3>
-    <button data-do="close" aria-label="关闭">${icon("close")}</button></header>${content}`;
+    <button data-do="close" aria-label="关闭">${icon("close")}关闭</button></header>${content}`;
   $(".shade", p.root).hidden = false;
   el.scrollTop = 0;
 }
@@ -97,7 +118,11 @@ function setSession(p, token, user) {
   if (token) sessionStorage.setItem(p.key, token);
   else sessionStorage.removeItem(p.key);
   if (p === ent) {
-    p.tab = "stations";
+    p.tab = "map";
+    p.filter = "all";
+    p.focusStation = null;
+    p.map.expand(false);
+    $("#overview").scrollTop = 0;
     $("#content").scrollTop = 0;
     renderEnterprise();
   } else renderCustomer();
@@ -141,8 +166,8 @@ async function readPortal(p, force = false) {
     renderCustomer();
     if (prev && !data.activeOrder) {
       const done = data.orders.find(o => o.orderId === prev);
-      if (done && !p.dialog) receipt(done);
-      else if (done) toast(car, "已停充，账单已生成");
+      if (done && data.settings.notifyOnChargeDone && !p.dialog) receipt(done);
+      else if (done && data.settings.notifyOnChargeDone) toast(car, "已停充，账单已生成");
     }
     if (queue?.estimatedWaitMinutes && data.activeQueue?.estimatedWaitMinutes === 0 && data.settings.notifyOnQueue)
       toast(car, "排队场站已有空闲枪");
@@ -217,6 +242,7 @@ $("#reset").onclick = () => {
     close(ent);
     close(car);
     car.data = null;
+    car.map.clearCache();
     await Promise.all([loadStations(), readPortal(ent, true), readPortal(car, true)]);
     toast(ent, "已重置演示数据");
   }));
@@ -226,87 +252,214 @@ function view(mode) {
   $$("[data-view]", $("#views")).forEach(b => b.classList.toggle("on", b.dataset.view === mode));
   if (mode === "enterprise" && car.dialog === "scan") close(car);
 }
-$("#views").onclick = e => { if (e.target.dataset.view) view(e.target.dataset.view); };
+$("#views").onclick = e => { const mode = e.target.closest("button")?.dataset.view; if (mode) view(mode); };
 if (matchMedia("(max-width: 920px)").matches) view("customer");
 
 
-// 地标锚点采用底图坐标，不改动服务端经纬度。
-const anchors = {
-  st_06: {x: 120, y: 66, side: "left", name: "白云万达"},
-  st_03: {x: 232, y: 36, side: "right", name: "广州东站"},
-  st_01: {x: 228, y: 66, side: "right", name: "天河体育"},
-  st_02: {x: 228, y: 102, side: "right", name: "花城汇"},
-  st_05: {x: 118, y: 162, side: "below", name: "江南西"},
-  st_04: {x: 332, y: 160, side: "below", name: "琶洲会展"},
-  st_07: {x: 262, y: 218, side: "left", name: "番禺万博"}
-};
-const map = $("#gz-map-svg"), group = $("#map-pan-group");
+// 经纬度分段投影，放大中心城区，保留机场与南站。道路和标记共用 800 × 560 坐标。
+const stationNames = ["天河体育","花城汇","广州东站","琶洲会展","江南西","白云万达",
+  "番禺万博","北京路","永庆坊","白云机场","科学城","广州南站"];
+const shortName = id => stationNames[Number(id.slice(-2)) - 1];
+const healthLabels = {fault:"故障", overload:"高负载", queuing:"排队", normal:"正常"};
+const latitudeBands = [[23.24,48],[23.17,125],[23.15,172],[23.12,290],[23.115,300],
+  [23.10,355],[23.09,377],[23.006,470],[22.989,514]];
+function project({lat,lng}) {
+  const i = latitudeBands.findIndex(([south], i) => i > 0 && lat >= south);
+  const [north,y] = latitudeBands[i - 1], [south,end] = latitudeBands[i];
+  return [(lng - 113.21) * 3200, y + (north - lat) / (north - south) * (end - y)];
+}
 const clamp = (v, low, high) => Math.max(low, Math.min(high, v));
-let zoom = 1, tx = 0, ty = 0, drag, rich = false;
-function transform(animate = false) {
-  tx = clamp(tx, 420 * (1 - zoom), 0);
-  ty = clamp(ty, 260 * (1 - zoom), 0);
-  group.style.transition = animate ? "transform .24s ease-out" : "";
-  group.style.transform = `translate(${tx}px,${ty}px) scale(${zoom})`;
-}
-function zoomMap(step, x = 210, y = 130) {
-  if (!step) {
+const position = [476,181]; // 天河模拟位置
+function createMap(p, root) {
+  const customer = p === car;
+  root.append($("#city-map").content.cloneNode(true));
+  const frame = $(".map-frame",root), pane = $(".map-window",frame), world = $(".world",pane);
+  const pins = $(".pins",pane), card = $(".map-card",frame);
+  const pattern = $("pattern",world);
+  pattern.id = p.name + "-streets";
+  $(".blocks",world).setAttribute("fill", "url(#" + pattern.id + ")");
+  for (const roads of $$(".streets,.arteries",world)) {
+    const border = roads.cloneNode(true);
+    border.classList.add("casing");
+    roads.before(border);
+  }
+  let zoom = 1, dx = 0, dy = 0, drag, selected, rows = [], style, preferred;
+  let w, h, sx, sy;
+  const expanded = () => frame.classList.contains("expanded");
+  const projectScreen = ([x,y]) => [w/2 + dx + (x-400)*sx, h/2 + dy + (y-280)*sy];
+  function controls() {
+    paint($(".map-tools",frame), button("plus","放大") + button("minus","缩小") +
+      (expanded() ? "" : button("home","复位") + button("layer","图层") + button("expand","展开")));
+    paint($(".map-bottom",frame), expanded() ?
+      (customer ? button("locate","定位") : "") + button("home","复位") +
+      button("layer","图层") + button("collapse","收起") : "");
+    frame.dataset.layer = style;
+    $('[data-do="layer"]', frame).title = style === "muted" ? "柔和专注 · 切换至标准日间" : "标准日间 · 切换至柔和专注";
+  }
+  function detail(s) {
+    card.hidden = !s;
+    if (!s) return;
+    const head = '<div class="between"><h3>' + s.name + '</h3>' + button("dismiss","关闭") + '</div>';
+    const faults = s.guns.filter(g => g.status === "fault");
+    paint(card, head + (customer ?
+      `<small>${s.address}</small><div class="between"><b>空闲 ${s.freeTotalGuns} / ${s.totalGuns} 枪 · 排队 ${s.queueCount} 车</b>
+        <strong class="mint">${money(s.totalPrice)}/度</strong></div>
+        ${button("station","查看场站",s.id,"primary")}` :
+      `<div class="row wrap"><b class="health ${s.healthStatus}">${healthLabels[s.healthStatus]}</b>
+        <b>${kw(s.totalLivePowerKw)}</b>负载 ${s.loadPercent}% · 待办 ${s.openWorkOrderCount} 单</div>
+        <div class="issues">${faults.map(g => '<div>' + g.label + ' · ' + escapeHtml(g.faultReason) + '</div>').join("") ||
+          "无故障枪 · 排队 " + s.queueCount + " 车"}</div>
+        ${button("diagnose",ent.data.roleView === "merchant" ? "查看站内枪口" : "处理工单",s.id,"primary")}`));
+  }
+  function draw() {
+    w = pane.clientWidth;
+    h = pane.clientHeight;
+    if (!w || !h) return;
+    sx = Math.min(w * 1.08, h * 2.1) / 800 * zoom;
+    sy = Math.min(h, w * 1.16) / 560 * zoom;
+    dx = clamp(dx,-365*sx,365*sx);
+    // 南侧站点也需要在详情卡上方留出可见区域。
+    dy = clamp(dy,-245*sy-card.offsetHeight/2,245*sy);
+    const [left,top] = projectScreen([0,0]);
+    world.style.transform = `translate(${left}px,${top}px) scale(${sx},${sy})`;
+    // 抵消宽高比分别缩放产生的字形变形。
+    world.style.setProperty("--label-scale", Math.sqrt(sy/sx));
+    world.style.setProperty("--label-height", Math.sqrt(sx/sy));
+    const size = Math.min(28, sy / zoom * 49, sx / zoom * 77);
+    pins.style.setProperty("--dot",size+"px");
+    const items = rows.map(s => {
+      const [x,y] = projectScreen(project(s));
+      const active = selected === s.id;
+      const state = customer ? (s.freeTotalGuns ? "normal" : "queuing") : s.healthStatus;
+      const count = customer ? s.freeTotalGuns || "排" : {fault:s.faultGuns,overload:"高",queuing:"排",normal:"✓"}[state];
+      const info = customer ? `闲${s.freeTotalGuns} · ${money(s.totalPrice)}` :
+        state === "fault" ? `故障 ${s.faultGuns} 枪` : healthLabels[state] + " " + s.loadPercent + "%";
+      const name = shortName(s.id);
+      return {s,x,y,active,state,count,info,name};
+    });
+    // 气泡优先向留白处展开，避让邻站点和已放置的标签。
+    const occupied = items.map(({x,y}) => [x-size/2,y-size/2,size,size]);
+    const [locX,locY] = projectScreen(position);
+    const located = customer && car.data?.settings.locationGranted;
+    if (located) occupied.push([locX-10,locY-10,20,20]);
+    const html = items.sort((a,b) => b.active-a.active).map(({s,x,y,active,state,count,info,name}) => {
+      let label = "";
+      if (active || (zoom >= 1.35 && x >= 0 && x <= w && y >= 0 && y <= h)) {
+        const width = 106, height = 39, gap = size/2+4;
+        const sides = [[x+gap,y-20],[x-width-gap,y-20],[x-width/2,y-height-gap],[x-width/2,y+gap]];
+        for (const shift of [14,-14,28,-28]) {
+          sides.push([x+gap,y-20+shift],[x-width-gap,y-20+shift],
+            [x-width/2+shift,y-height-gap],[x-width/2+shift,y+gap]);
+        }
+        function score([a,b]) {
+          let cost = a<2 || a+width>w-2 || b<2 || b+height>h-2 ? 10 : 0;
+          for (const [l,t,r,d] of occupied) {
+            if (a<l+r+2 && a+width+2>l && b<t+d+2 && b+height+2>t) cost++;
+          }
+          return cost;
+        }
+        const [a,b] = sides.find(side => !score(side)) || sides.sort((a,b) => score(a)-score(b))[0];
+        occupied.push([a,b,width,height]);
+        label = `<span class="bubble" style="left:${a-x}px;top:${b-y}px">${name}<small>${info}</small></span>`;
+      }
+      return `<button class="pin ${state} ${active ? "selected" : ""}" data-do="select" data-value="${s.id}"
+        style="left:${x}px;top:${y}px" title="${s.name} · ${info}" aria-label="${s.name} · ${info}">
+        <span class="dot">${count}</span>${label}</button>`;
+    }).join("");
+    paint(pins,html + (located ?
+      `<i class="location" style="left:${locX}px;top:${locY}px" title="我的位置 · 天河区"></i>` : ""));
+  }
+  function scale(next,x=w/2,y=h/2) {
+    next = clamp(next,1,4);
+    dx = x-w/2 - (x-w/2-dx) * next/zoom;
+    dy = y-h/2 - (y-h/2-dy) * next/zoom;
+    zoom = next;
+    draw();
+  }
+  function center(point) {
+    dx = (400-point[0])*sx;
+    dy = (280-point[1])*sy - (card.hidden ? 0 : card.offsetHeight/2);
+    draw();
+  }
+  function reset() {
     zoom = 1;
-    tx = 0;
-    ty = 0;
-    transform(false);
-    return;
+    dx = dy = 0;
+    selected = null;
+    detail(null);
+    draw();
   }
-  const next = clamp(zoom + step, 1, 3);
-  tx = x - (x - tx) * next / zoom;
-  ty = y - (y - ty) * next / zoom;
-  zoom = next;
-  transform(true);
-}
-const point = e => new DOMPoint(e.clientX, e.clientY).matrixTransform(map.getScreenCTM().inverse());
-map.onwheel = e => {
-  e.preventDefault();
-  const {x, y} = point(e);
-  zoomMap(e.deltaY < 0 ? .25 : -.25, x, y);
-};
-map.onpointerdown = e => {
-  if (e.target.closest(".pin") || !e.isPrimary) return;
-  const {x, y} = point(e);
-  drag = {x: x - tx, y: y - ty};
-  map.setPointerCapture(e.pointerId);
-};
-map.onpointermove = e => {
-  if (!drag || !e.isPrimary) return;
-  const {x, y} = point(e);
-  tx = x - drag.x;
-  ty = y - drag.y;
-  transform();
-};
-map.onlostpointercapture = () => drag = null;
-map.onkeydown = e => {
-  if (e.target.matches(".pin") && ["Enter", " "].includes(e.key)) {
+  function expand(on) {
+    frame.classList.toggle("expanded",on);
+    p.root.classList.toggle("map-open",on);
+    controls();
+    reset();
+  }
+  function update(list) {
+    rows = list;
+    const setting = customer ? car.data?.settings.defaultMapStyle : "standard";
+    if (preferred !== setting || !style) {
+      preferred = setting;
+      style = setting || "standard";
+      controls();
+    }
+    if (!list.some(s => s.id === selected)) selected = null;
+    detail(list.find(s => s.id === selected));
+    draw();
+  }
+  function action(key,id) {
+    switch (key) {
+      case "plus": return scale(zoom+.4);
+      case "minus": return scale(zoom-.4);
+      case "home": return reset();
+      case "expand": case "collapse": return expand(key === "expand");
+      case "layer":
+        style = style === "muted" ? "standard" : "muted";
+        controls();
+        return toast(p,style === "muted" ? "柔和专注" : "标准日间");
+      case "locate":
+        if (!car.data?.settings.locationGranted) return toast(car,"请在「我的 → 设置中心」开启位置授权");
+        reset();
+        scale(1.8);
+        return center(position);
+      case "dismiss": selected = null; detail(null); return draw();
+      case "select": {
+        const s = rows.find(s => s.id === id);
+        if (!s) return;
+        if (!customer && !expanded()) $("#overview").scrollTop = 0;
+        selected = id;
+        detail(s);
+        center(project(s));
+      }
+    }
+  }
+  pane.onwheel = e => {
     e.preventDefault();
-    stationSheet(e.target.dataset.value);
-  }
-};
-function pin(s, visible) {
-  const {x, y, side, name} = anchors[s.id] || {
-    x: clamp(45 + (s.lng - 113.245) * 330 / .145, 14, 406),
-    y: clamp(25 + (23.185 - s.lat) * 1110, 18, 210), side: "below", name: s.name.slice(0, 4)
+    const box = pane.getBoundingClientRect();
+    scale(zoom + (e.deltaY < 0 ? .2 : -.2),e.clientX-box.left,e.clientY-box.top);
   };
-  const free = s.freeTotalGuns, color = free ? "green" : "amber";
-  const status = free ? `闲${free} · ${money(s.totalPrice)}` : `排${s.queueCount}车`;
-  const w = free ? 126 : 102;
-  const left = side === "left" ? clamp(x - w - 12, 8, 412 - w) : side === "below" ? clamp(x - w / 2, 6, 414 - w) : clamp(x + 20, 8, 414 - w);
-  const top = side === "below" ? y + 16 : y - 12;
-  const label = escapeHtml(name + "  " + status);
-  return `<g class="pin" data-do="station" data-value="${s.id}" role="button" tabindex="0" aria-label="${label}" opacity="${visible ? 1 : .3}">
-    <path d="M${x} ${y} L${left+w/2} ${top+12}" stroke="white" stroke-width="2.6"/>
-    <circle cx="${x}" cy="${y}" r="3.6" stroke="#fff" stroke-width="1.7" fill="url(#${color})"/>
-    <rect x="${left}" y="${top}" width="${w}" height="24" rx="12" fill="url(#${color})" stroke="white" stroke-width="2"/>
-    <text x="${left+w/2}" y="${top+16}" text-anchor="middle" textLength="${w-19}" lengthAdjust="spacingAndGlyphs">${label}</text>
-  </g>`;
+  pane.onpointerdown = e => {
+    if (e.target.closest("button") || !e.isPrimary) return;
+    drag = [e.clientX-dx,e.clientY-dy];
+    pane.setPointerCapture(e.pointerId);
+  };
+  pane.onpointermove = e => {
+    if (!drag || !e.isPrimary) return;
+    dx = e.clientX-drag[0];
+    dy = e.clientY-drag[1];
+    draw();
+  };
+  pane.onlostpointercapture = () => drag = null;
+  const observer = new ResizeObserver(draw);
+  observer.observe(pane);
+  update([]);
+  function clearCache() {
+    style = preferred || "standard";
+    controls();
+    reset();
+  }
+  return {update,action,expand,reset,clearCache};
 }
+car.map = createMap(car,$("#car-map"));
 let filter = "all", stations = [], stationSeq = 0, debounce;
 async function loadStations() {
   const seq = ++stationSeq;
@@ -320,11 +473,11 @@ async function loadStations() {
     $("#sync").textContent = "实时同步";
     const {summary: m, stations: list} = data;
     stations = (all || data).stations;
-    const visible = new Set(list.map(s => s.id));
-    paint($("#map-pins-layer"), stations.map(s => pin(s, visible.has(s.id))).join(""));
+    car.visible = list;
+    car.map.update(list);
     paint($("#summary"), `<span>场站 <b>${m.stationCount}</b></span><span>空闲 <b class="mint">${m.totalFreeGuns}</b> / ${m.totalGuns} 枪</span><span>排队 <b class="orange">${m.totalQueuingCars}</b> 车</span>`);
     paint($("#stations"), list.map(s => `<button class="station card stack" data-do="station" data-value="${s.id}">
-      <div class="between"><div><h3>${s.name}</h3><small>${s.distanceKm} km · ${s.address}</small></div>
+      <div class="between"><div><h3>${icon("pin")}${s.name}</h3><small>${s.distanceKm} km · ${s.address}</small></div>
       <strong class="mint">${money(s.totalPrice)}<small>/度</small></strong></div>
       <div class="row wrap">${tag("快充 " + s.freeFastGuns + "/" + s.totalFastGuns)}
       ${s.totalSlowGuns ? tag("慢充 " + s.freeSlowGuns + "/" + s.totalSlowGuns, "blue") : ""}
@@ -341,9 +494,10 @@ $("#keyword").oninput = () => {
   debounce = setTimeout(loadStations, 220);
 };
 $("#filters").onclick = e => {
-  if (!e.target.dataset.filter) return;
-  filter = e.target.dataset.filter;
-  $$("#filters button").forEach(b => b.classList.toggle("on", b === e.target));
+  const choice = e.target.closest("button");
+  if (!choice) return;
+  filter = choice.dataset.filter;
+  $$("#filters button").forEach(b => b.classList.toggle("on", b === choice));
   loadStations();
 };
 const statusName = {charging: "在充", fault: "故障", idle: "空闲"};
@@ -405,7 +559,7 @@ function scanner() {
   const demos = [["空闲快充","idle","fast"],["空闲慢充","idle","slow"],["在充","charging"],["故障","fault"]];
   sheet(car, "scan", "扫码充电", `<div class="stack">
     <div class="scanner">${icon("qr")}<video id="camera" muted playsinline></video><i></i></div>
-    <form data-form="code" class="row"><input aria-label="枪口编号" name="code" placeholder="输入 10 位枪口编号" inputmode="numeric" pattern="[0-9]{10}" maxlength="10" required><button class="primary">识别</button></form>
+    <form data-form="code" class="row"><input aria-label="枪口编号" name="code" placeholder="输入 10 位枪口编号" inputmode="numeric" pattern="[0-9]{10}" maxlength="10" required><button class="primary">${icon("scan")}识别</button></form>
     <h4>模拟桩二维码</h4><div class="demo-grid">${demos.map(([name,status,type]) => {
       const g = guns.find(g => g.status === status && (!type || type === g.type));
       return g ? button("identify", `${icon("qr")}<span>${name}<small>${g.gunCode}</small></span>`, g.gunCode, "row " + status) : "";
@@ -432,13 +586,14 @@ function confirmGun(s) {
         <input type="hidden" name="stationId" value="${s.stationId}"><input type="hidden" name="gunId" value="${g.gunId}"><input type="hidden" name="expectedTotalPrice" value="${s.totalPrice}">
         <label class="choice"><input type="radio" name="payMode" value="wallet" ${mode === "wallet" ? "checked" : ""}>钱包余额支付 <b>${money(wallet.balance)}</b></label>
         <label class="choice"><input type="radio" name="payMode" value="prepay" ${mode === "prepay" ? "checked" : ""}>单次预付 <b>¥50</b></label>
-        <button class="primary">启动充电</button>
+        <button class="primary">${icon("bolt")}启动充电</button>
       </form>` : button("loginGun","登录并继续",g.gunCode,"primary")}
     </div>`);
 }
 
 
 function customerTab(tab) {
+  car.map.expand(false);
   close(car);
   car.tab = tab;
   $("#page-title").textContent = {find:"找桩", active:"充电", mine:"我的"}[tab];
@@ -453,15 +608,16 @@ function account(resume = "") {
     <form data-form="login" class="stack" data-resume="${resume}">
       <input name="username" aria-label="手机号" autocomplete="username" value="13800138821" required>
       <input name="password" aria-label="密码" autocomplete="current-password" type="password" value="123456" required>
-      <button class="primary">登录</button>
+      <button class="primary">${icon("user")}登录</button>
     </form>${car.user ? button("logout","退出登录","","danger") : ""}</div>`);
 }
 function renderCustomer() {
   const d = car.data, order = d?.activeOrder, q = d?.activeQueue;
-  $("#account").textContent = d ? car.user.displayName + " · " + d.settings.plateNumber : "车主登录";
+  car.map.update(car.visible || []);
+  $("#account").innerHTML = icon("user") + (d ? car.user.displayName + " · " + escapeHtml(d.settings.plateNumber) : "车主登录");
   $("#sticky").hidden = (!order && !q) || car.tab === "active";
-  $("#sticky").textContent = order ? `充电中 · SOC ${order.currentSoc}% · ${kw(order.livePowerKw)}   ›` :
-    q ? `排队 ${q.queueNo} · 前方 ${q.aheadCount} 车   ›` : "";
+  $("#sticky").innerHTML = order ? icon("bolt") + `充电中 · SOC ${order.currentSoc}% · ${kw(order.livePowerKw)}   ›` :
+    q ? icon("pin") + `排队 ${q.queueNo} · 前方 ${q.aheadCount} 车   ›` : "";
   if (!d) {
     const prompt = empty(button("account","车主登录","","primary"));
     $("#active").innerHTML = prompt;
@@ -478,7 +634,7 @@ function renderCustomer() {
     <div class="wallet stack">
       <div class="between"><div class="row">${icon("wallet")}钱包余额</div>${button("transactions","收支流水 ›")}</div>
       <strong>${money(wallet.balance)}</strong>
-      <div class="row">${[50,100,200].map(n => button("topup","+¥" + n,n)).join("")}</div>
+      <div class="row">${[50,100,200].map(n => button("topup","充 ¥" + n,n)).join("")}</div>
     </div>
     ${button("settings", `<b>设置中心</b><span>${s.autoStopOnTargetSoc ? s.targetSoc + "% 停充" : "手动停充"} · ${s.defaultPayMode === "wallet" ? "钱包" : "单次预付"} ›</span>`, "", "card between")}
     <h3>充电账单</h3>
@@ -536,22 +692,83 @@ function transactions() {
 function settings() {
   const s = car.data.settings;
   const toggle = (key,text) => `<label class="between">${text}<input name="${key}" type="checkbox" ${s[key] ? "checked" : ""}></label>`;
-  sheet(car, "settings", "设置中心", `<form data-form="settings" class="stack">
+  const field = (key,text,attrs="") => `<label>${text}<input name="${key}" value="${escapeHtml(s[key])}" ${attrs}></label>`;
+  sheet(car, "settings", "设置中心", `<form data-form="settings" class="stack preferences">
+    <section class="stack"><h4>${icon("battery")}车辆与充电偏好</h4>
+    ${field("plateNumber","车牌",car.data.activeQueue ? "readonly" : "required")}
+    ${field("vehicleModel","车型","required")}
+    ${field("batteryCapacityKwh","电池容量 (kWh)",'type="number" step="any" min="20" max="200" required')}
     ${toggle("autoStopOnTargetSoc","达到目标自动停充")}
     <label>目标电量 <b class="mint" id="goal">${s.targetSoc}%</b>
-      <input name="targetSoc" type="range" min="50" max="100" value="${s.targetSoc}"></label>
-    ${toggle("notifyOnQueue","排队提醒")}
-    <label>默认扣费方式<select name="defaultPayMode">
+      <input name="targetSoc" type="range" min="50" max="100" value="${s.targetSoc}"></label></section>
+    <section class="stack"><h4>${icon("bell")}通知提醒</h4>
+    ${toggle("notifyOnQueue","排队提醒")}${toggle("notifyOnChargeDone","充满提醒")}${toggle("notifyOnPromo","优惠提醒")}</section>
+    <section class="stack"><h4>${icon("wallet")}支付与发票</h4>
+    <label>默认支付方式<select name="defaultPayMode">
       <option value="wallet">钱包余额支付</option><option value="prepay" ${s.defaultPayMode === "prepay" ? "selected" : ""}>单次预付 ¥50</option>
     </select></label>
-    <label>车牌<input name="plateNumber" value="${escapeHtml(s.plateNumber)}" ${car.data.activeQueue ? "readonly" : ""} required></label>
-    <label>车型<input name="vehicleModel" value="${escapeHtml(s.vehicleModel)}" required></label>
-    <label>电池容量 (kWh)<input name="batteryCapacityKwh" type="number" value="${s.batteryCapacityKwh}" step="any" min="20" max="200" required></label>
-    <button class="primary">保存设置</button></form>`);
+    ${toggle("passwordlessPay","免密支付（模拟）")}
+    ${field("invoiceTitle","发票抬头",'maxlength="64" required')}
+    ${field("invoiceTaxNo","税号",'maxlength="32"')}${field("invoiceEmail","发票邮箱",'inputmode="email"')}</section>
+    <section class="stack"><h4>${icon("lock")}账号与安全</h4>
+      ${button("password","修改密码")}${button("devices","登录设备管理")}${button("logout","退出登录","","danger")}
+    </section>
+    <section class="stack"><h4>${icon("layer")}隐私与通用</h4>
+      ${toggle("locationGranted","位置授权")}
+      <label>地图默认图层<select name="defaultMapStyle">
+        <option value="standard">标准日间</option><option value="muted" ${s.defaultMapStyle === "muted" ? "selected" : ""}>柔和专注</option>
+      </select></label>
+      ${button("clear","清除本地缓存")}${line("关于穗充网联","v3.0")}
+    </section>
+    <button class="primary">${icon("check")}保存设置</button></form>
+    <div id="security" hidden></div>`);
   $('[name="targetSoc"]').oninput = e => $("#goal").textContent = e.target.value + "%";
 }
+function security(html) {
+  const area = $("#security");
+  const back = !html;
+  if (!back && area.hidden) car.settingsScroll = $(".sheet",car.root).scrollTop;
+  $(".preferences").hidden = !back;
+  area.hidden = back;
+  area.innerHTML = back ? "" : `<div class="stack">${button("back","返回设置")}${html}</div>`;
+  $(".sheet",car.root).scrollTop = back ? car.settingsScroll : 0;
+}
+function devices(id) {
+  exclusive(car,async current => {
+    const token = car.token;
+    if (id) await api("/api/auth/sessions/"+id+"/revoke",token,{});
+    const {sessions} = await api("/api/auth/sessions",token);
+    if (!current() || token !== car.token) return;
+    security("<h3>登录设备管理</h3>" + sessions.map(s =>
+      `<div class="item between"><div><b>${escapeHtml(s.device)}</b><small>${s.location} · ${s.loginAt}</small></div>
+        ${s.current ? tag("当前设备") : button("revoke","下线",s.sessionId,"danger")}</div>`).join(""));
+    if (id) toast(car,"已下线设备");
+  });
+}
 
-const badges = {hq_admin:"平台总控",merchant:"分站商家 · 多租户隔离",ops:"驻站运维 · 管桩不见钱"};
+function overview(d) {
+  const {metrics:m,stations} = d;
+  const filters = {all:"全部", ...healthLabels};
+  const counts = {all:m.stationCount,fault:m.faultStationCount,overload:m.overloadStationCount};
+  paint($("#health-filters"),Object.entries(filters).map(([key,name]) =>
+    button("health",name+" "+(counts[key] ?? stations.filter(s => s.healthStatus === key).length),
+      key,key + (ent.filter === key ? " on" : ""))).join(""));
+  const visible = stations.filter(s => ent.filter === "all" || ent.filter === s.healthStatus);
+  const order = Object.keys(healthLabels);
+  const alerts = visible.filter(s => s.healthStatus !== "normal").sort((a,b) =>
+    order.indexOf(a.healthStatus) - order.indexOf(b.healthStatus) ||
+    b.faultGuns - a.faultGuns || b.loadPercent - a.loadPercent);
+  paint($("#alarms"), '<h3>异常站点清单 <span>' + alerts.length + '</span></h3>' +
+    (alerts.map(s => `<button class="alarm ${s.healthStatus}" data-do="select" data-value="${s.id}">
+      ${icon(s.faultGuns ? "alert" : "bolt")}<span>${shortName(s.id)}<small>${s.district} · ${kw(s.totalLivePowerKw)}</small></span>
+      <b>${s.faultGuns ? "故障 "+s.faultGuns+" 枪" : s.healthStatus === "queuing" ? "排队 "+s.queueCount+" 车" : "高负载 "+s.loadPercent+"%"}</b>
+    </button>`).join("") || empty("暂无异常站点")));
+  ent.map.update(visible);
+}
+ent.filter = "all";
+ent.map = createMap(ent,$("#network-map"));
+
+const badges = {hq_admin:"平台总控",merchant:"分站商家",ops:"驻站运维"};
 const metric = (label, value, sub = "", style = "") =>
   `<div class="metric ${style}"><span>${label}</span><strong>${value}</strong><small>${sub}</small></div>`;
 function renderEnterprise() {
@@ -559,7 +776,12 @@ function renderEnterprise() {
   $("#gate").hidden = !!d;
   $("#desk").hidden = !d;
   $("#reset").hidden = d?.roleView !== "hq_admin";
+  $("#overview").hidden = !d || ent.tab !== "map";
+  $("#content").hidden = !d || ent.tab === "map";
   if (!d) {
+    ent.map.update([]);
+    paint($("#alarms"), "");
+    paint($("#health-filters"), "");
     for (const id of ["desk-head","kpis","tabs","content"]) paint($("#" + id), "");
     return;
   }
@@ -567,20 +789,26 @@ function renderEnterprise() {
   const ops = role === "ops", hq = role === "hq_admin";
   paint($("#desk-head"), `<div class="row wrap">${tag(badges[role], ops ? "gold" : hq ? "blue" : "")}
     <h2>${ent.user.orgName}</h2></div><div class="row"><small>${ent.user.displayName}</small>
-    <button data-do="refresh" aria-label="刷新" title="刷新">${icon("refresh")}</button>${button("logout","退出 / 切换角色")}</div>`);
+    <button data-do="refresh" aria-label="刷新" title="刷新">${icon("refresh")}刷新</button>${button("logout","退出切换")}</div>`);
   paint($("#kpis"), metric("实时总功率", kw(m.totalLivePowerKw), "额定 " + m.ratedCapacityKw + " kW", "live") +
     metric("负载率", m.loadPercent.toFixed(1) + "%", `<i class="ring" style="--load:${m.loadPercent}%"></i>在充 ${m.chargingGuns} 枪`) +
     metric(`${m.stationCount} 站 · ${m.totalGuns} 枪`, "空闲 " + m.idleGuns, `排队 ${m.totalQueuingCars} 车 · 故障 ${m.faultGuns} 枪`) +
     (ops ? metric("待办工单",m.openWorkOrderCount,"巡检运维") :
       metric(hq ? "累计实收" : "可提现余额", money(hq ? m.escrowTotalAmount : m.merchantAvailableBalance), `已清分 ${m.orderCount} 笔`)));
-  const tabs = [["stations","场站管理"],["power","⚡ 实时功率监控"],["jobs",`维修工单 · ${m.openWorkOrderCount}`]];
-  if (!ops) tabs.push(["ledger",hq ? "统一清分 · 审批 " + m.pendingWithdrawalCount : "分账与提现"]);
+  const tabs = [["map","全网地图"],["stations","场站管理"],["power","实时功率"],["jobs",`维修工单 · ${m.openWorkOrderCount}`]];
+  if (!ops) tabs.push(["ledger","清分与提现"]);
   paint($("#tabs"), tabs.map(([id,name]) => button("tab",name,id,ent.tab === id ? "on" : "")).join(""));
+  if (ent.tab === "map") return overview(d);
   const area = $("#content");
   const scrolls = $$(".table-wrap",area).map(el => el.scrollLeft);
   const pages = {stations: stationCards, power: powerPage, jobs: jobsPage};
   if (!ops) pages.ledger = ledgerPage;
-  paint(area, pages[ent.tab](d));
+  const sid = ent.focusStation;
+  const scoped = sid ? {...d, stations:d.stations.filter(s => s.id === sid),
+    workOrders:d.workOrders.filter(j => j.stationId === sid && j.status !== "resolved")} : d;
+  const heading = sid ? `<div class="between scope"><b>${shortName(sid)} · ${ent.tab === "jobs" ? "未办结" : "枪口"}</b>
+    ${button("tab","查看全部",ent.tab)}</div>` : "";
+  paint(area, heading + pages[ent.tab](scoped));
   $$(".table-wrap",area).forEach((el,i) => el.scrollLeft = scrolls[i] || 0);
 }
 function stationCards({stations, roleView}) {
@@ -603,7 +831,7 @@ function stationCards({stations, roleView}) {
 }
 function powerPage({stations}) {
   return `<article class="card stack"><h3>场站负载率</h3>${stations.map(s =>
-    `<div class="load"><b>${anchors[s.id]?.name || s.name}</b>
+    `<div class="load"><b>${shortName(s.id)}</b>
       <div><i style="width:${s.loadPercent}%"></i></div>
       <strong>${kw(s.totalLivePowerKw)}</strong><b>${s.loadPercent.toFixed(1)}%</b></div>`).join("")}</article>` +
     stations.map(s => `<article class="card stack readings"><div class="between wrap"><h3>${s.name}</h3>${tag(kw(s.totalLivePowerKw))}</div>
@@ -639,7 +867,7 @@ function ledgerPage({roleView,clearingLedger: l, metrics: m}) {
     ])) : empty("暂无提现申请")}</article>
     <article class="card stack"><h3>三方清分流水</h3>
     ${table(["场站","电量","实扣","电费","商家 90%","平台 10%","结算时间","订单编号"],
-    l.records.map(r => [anchors[r.stationId]?.name || r.stationName, r.kwh + " 度", money(r.actualAmount),
+    l.records.map(r => [shortName(r.stationId), r.kwh + " 度", money(r.actualAmount),
       money(r.gridElecAmount), money(r.merchantShareAmount), money(r.platformFeeAmount), r.settledAt, r.orderId]))}</article>`;
 }
 
@@ -648,14 +876,22 @@ const enterprise = "/api/enterprise";
 function customerAction(action, value) {
   switch (action) {
     case "mine": case "active": case "find": return customerTab(action);
-    case "plus": return zoomMap(.4);
-    case "minus": return zoomMap(-.4);
-    case "home": return zoomMap(0);
-    case "layer":
-      rich = !rich;
-      $("#gz-map-bg-img").setAttribute("href", rich ? "/assets/gz_cartoon_map_rich.png" : "/assets/gz_cartoon_map.png");
-      $("#layer-name").textContent = rich ? "微缩街景" : "清爽卡通";
-      break;
+    case "password": return security(`<h3>修改密码</h3><form class="stack" data-form="password">
+      <label>旧密码<input type="password" name="oldPassword" autocomplete="current-password" required></label>
+      <label>新密码<input type="password" name="newPassword" autocomplete="new-password" placeholder="6 至 32 位" required></label>
+      <button class="primary">${icon("check")}确认修改</button></form>`);
+    case "back": return security();
+    case "devices": return devices();
+    case "revoke": return devices(value);
+    case "clear":
+      clearTimeout(debounce);
+      stations = car.visible = [];
+      paint($("#stations"), "");
+      car.map.update([]);
+      $("#keyword").value = "";
+      $('[data-filter="all"]').click();
+      car.map.clearCache();
+      return toast(car,"已清除本地搜索和地图缓存");
     case "account": return account();
     case "loginGun": return account(value);
     case "station": return stationSheet(value);
@@ -664,7 +900,7 @@ function customerAction(action, value) {
     case "fault":
       if (!car.user) return account();
       return sheet(car,"fault","枪口报修", `<form class="stack" data-form="fault" data-id="${value}">
-        <input name="reason" aria-label="故障原因" placeholder="故障原因" required><button class="primary">提交报修</button></form>`);
+        <input name="reason" aria-label="故障原因" placeholder="故障原因" required><button class="primary">${icon("wrench")}提交报修</button></form>`);
     case "join": case "cancel":
       return submit(car,"/api/queue",{stationId:value, action}, () => customerTab("active"));
     case "stop":
@@ -681,7 +917,19 @@ function enterpriseAction(action, value) {
   if (!d) return;
   switch (action) {
     case "refresh": return exclusive(ent, () => Promise.all([loadStations(), readPortal(ent,true)]));
+    case "health":
+      ent.filter = value;
+      ent.map.reset();
+      return overview(d);
+    case "diagnose":
+      ent.map.expand(false);
+      ent.focusStation = value;
+      ent.tab = d.roleView === "merchant" ? "stations" : "jobs";
+      renderEnterprise();
+      $("#content").scrollTop = 0;
+      break;
     case "tab":
+      ent.focusStation = null;
       if (value === "ledger" && d.roleView === "ops") return;
       ent.tab = value;
       renderEnterprise();
@@ -693,7 +941,7 @@ function enterpriseAction(action, value) {
         <b>${s.name}</b>
         <label>电费 / 度<input type="number" name="elecPrice" min=".01" max="10" step=".01" value="${s.elecPrice}" required></label>
         <label>服务费 / 度<input type="number" name="servicePrice" min=".01" max="10" step=".01" value="${s.servicePrice}" required></label>
-        <button class="primary">保存调价</button></form>`);
+        <button class="primary">${icon("check")}保存调价</button></form>`);
       break;
     }
     case "lock": case "resolve": {
@@ -703,7 +951,7 @@ function enterpriseAction(action, value) {
       sheet(ent,action,lock ? "故障锁枪" : "办结工单", `<form class="stack" data-form="${action}" data-id="${value}">
         <b>${lock ? item.label + " · " + item.gunCode : item.stationName + " · " + item.gunLabel}</b>
         <label>${lock ? "锁枪原因" : "处置记录"}<input name="note" required value="${lock ? "设备异常，待检修" : "检修完成，复测正常"}"></label>
-        <button class="primary">${lock ? "锁枪并派单" : "办结并解锁"}</button></form>`);
+        <button class="primary">${icon("wrench")}${lock ? "锁枪并派单" : "办结并解锁"}</button></form>`);
       break;
     }
     case "unlock": return submit(ent,`${enterprise}/guns/${value}/status`,{status:"idle"});
@@ -713,7 +961,7 @@ function enterpriseAction(action, value) {
       const balance = d.clearingLedger.myLedger.availableBalance;
       sheet(ent,"withdraw","申请提现", `<form class="stack" data-form="withdraw">
         <label>提现金额 · 可用 ${money(balance)}<input name="amount" type="number" step=".01" min=".01" max="${balance}" value="${Math.min(100,balance)}" required></label>
-        <button class="primary" ${balance > 0 ? "" : "disabled"}>提交申请</button></form>`);
+        <button class="primary" ${balance > 0 ? "" : "disabled"}>${icon("check")}提交申请</button></form>`);
       break;
     }
   }
@@ -728,9 +976,17 @@ function handleForm(p, form) {
       fields.expectedTotalPrice = Number(fields.expectedTotalPrice);
       if (fields.payMode === "prepay") fields.prepayAmount = 50;
       return submit(car,"/api/orders/start", fields, () => customerTab("active"));
+    case "password":
+      return exclusive(car,async current => {
+        await api("/api/auth/password",car.token,fields);
+        if (current()) {
+          security();
+          toast(car,"密码已修改");
+        }
+      });
     case "settings":
       for (const key of ["targetSoc","batteryCapacityKwh"]) fields[key] = Number(fields[key]);
-      for (const key of ["notifyOnQueue","autoStopOnTargetSoc"]) fields[key] = !!fields[key];
+      for (const box of $$("input[type=checkbox]",form)) fields[box.name] = box.checked;
       return submit(car,"/api/customer/settings", fields, () => toast(car,"已保存设置"));
     case "fault": return submit(car,"/api/customer/report-fault",
       {reason:fields.reason, stationId:car.stationId, gunId:id}, () => toast(car,"报修已提交"));
@@ -748,6 +1004,8 @@ for (const p of [car,ent]) {
     if (e.target.matches(".shade")) return close(p);
     if (!el || (p.dialog && !el.closest(".sheet"))) return;
     const {do:action, value} = el.dataset;
+    if (["plus","minus","home","locate","layer","expand","collapse","select","dismiss"].includes(action))
+      return p.map.action(action,value);
     if (action === "close") return close(p);
     if (action === "logout") return logout(p);
     if (action === "preset") {

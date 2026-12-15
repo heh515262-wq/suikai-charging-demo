@@ -3,19 +3,82 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>穗充网联 · 广州公共充电与统一清分平台 Demo V2</title>
+  <title>穗充网联 · 广州公共充电与统一清分平台 Demo V3</title>
   <link rel="stylesheet" href="/styles.css">
   <script defer src="/app.js"></script>
 </head>
 <body>
+  <template id="city-map">
+    <div class="map-frame">
+      <div class="map-window">
+        <div class="world">
+          <svg class="city" viewBox="0 0 800 560" preserveAspectRatio="none" xmlns="http://www.w3.org/2000/svg" aria-label="广州七区充电地图">
+            <defs>
+              <pattern width="136" height="96" patternUnits="userSpaceOnUse" patternTransform="rotate(-14)">
+                <path class="lane" d="M0 0H136V96H0ZM0 28H95V0M36 28V96M0 62H136M69 62V96M115 62V24"/>
+              </pattern>
+            </defs>
+            <rect class="blocks" x="-600" y="-700" width="2000" height="1960"/>
+            <g class="parks">
+              <path d="M-300 27Q-36 114 55 67T197 58L230 8 301 -48 376 -45 414 -223 -280 -305Z"/>
+              <path d="M295 88Q328 64 356 89L383 80 410 102 379 121 345 125 316 154 283 144 266 124Z"/>
+              <path d="M395 -160L481 34Q458 60 488 84L529 75 561 114 617 93 635 72 688 82 734 57 878 83 918 -174Z"/>
+              <path d="M515 168L552 145 585 163 602 156 654 175 630 193 589 188 547 208 504 199Z"/>
+              <path d="M779 119Q803 102 857 135L943 195 795 226 750 179Z"/>
+              <path d="M-96 184L-15 162 54 190 34 218 68 249 3 282 -90 241Z"/>
+              <path d="M93 166L128 158 151 182 136 210 109 205Z M200 194L231 185 245 208 220 223 193 213Z"/>
+              <path d="M302 248L327 236 335 264 312 268Z M389 276L415 261 436 279 417 302 392 300Z"/>
+              <path d="M358 369Q392 353 450 363L467 377 423 393 377 390Z M33 385L74 370 99 390 82 424 46 424Z"/>
+              <path d="M492 461L544 439 568 462 633 445 676 480 645 513 590 495 564 527 525 509Z"/>
+              <path d="M-180 507L99 469 134 491 106 526 164 561 97 606 -108 630Z M291 537L376 519 437 551 495 675 370 716Z"/>
+            </g>
+            <g class="streets">
+              <path d="M-142 123L142 127 296 55 432 34 519 104 771 129 917 141 M-55 171L154 163 263 170 403 158 437 168 504 149 662 135 810 188"/>
+              <path d="M-20 219L151 228 248 211 392 217 486 210 569 231 756 191 861 209 M51 264L151 269 266 246 438 243 513 267 800 239 M71 297L187 282 261 282 375 298 502 276 632 275 845 302"/>
+              <path d="M92 61L100 169 77 223 119 310 M153 20L186 120 162 188 179 312 M215 -77L259 75 237 154 265 307 M352 -90L316 104 326 170 313 324 M386 152L392 316 M427 80L454 199 442 328 M617 109L635 207 605 310 M752 72L706 185 708 352"/>
+              <path d="M80 353L214 345 379 360 581 318 M139 381L229 388 317 369 442 380 596 348 M181 320L162 408 M259 311L276 412 M335 322L339 417 M491 309L531 398"/>
+              <path d="M-60 489L128 447 296 459 510 441 633 425 847 468 M68 550L263 496 404 518 566 474 M144 421L215 567 M302 428L278 526 306 597 M391 435L398 615 M492 403L470 510 564 597 M743 354L715 468 795 639"/>
+            </g>
+            <g class="water">
+              <path stroke-width="13" d="M-90 91C27 116 92 108 54 179S17 287 83 337 M615 363Q653 410 759 411T925 493 M361 415Q383 449 355 477T419 572L527 682"/>
+              <path stroke-width="21" d="M-100 367C38 384 47 353 83 337S167 294 221 305 324 338 408 317 506 290 560 303 623 351 672 353 806 303 937 366"/>
+              <path stroke-width="24" d="M83 337C131 386 158 402 233 411S365 429 456 407 560 390 601 363Q626 342 672 353"/>
+              <path stroke-width="6" d="M45 273Q28 319 -44 315 M335 326Q357 387 423 389T443 410 M685 353Q729 324 773 352T905 327"/>
+            </g>
+            <g class="arteries">
+              <path d="M-103 238Q88 255 153 248L272 229 440 232Q480 233 525 249T695 240L903 218"/>
+              <path d="M-66 63L71 90Q121 100 154 137T248 167L379 181 496 171Q545 166 602 128L723 106 952 74"/>
+              <path d="M325 -167L282 11Q279 40 239 72L210 93Q181 113 203 153L226 213 235 320 212 407Q200 452 231 508L302 687"/>
+              <path d="M32 14L116 100Q143 129 126 199L124 255Q124 280 141 319L168 362Q186 395 239 391L274 388 334 383Q373 378 406 356L478 333 529 321 720 273 832 269"/>
+              <path d="M484 -113L429 45Q415 87 416 154L421 279Q420 318 398 341L359 384Q342 399 371 432L426 481 492 597 460 712"/>
+              <path d="M13 434L88 443Q136 452 180 440L253 420 364 437Q425 444 474 426L613 382 879 384 M551 21L527 110 551 215Q556 257 528 297L501 345Q488 370 517 402L596 558"/>
+              <path d="M-40 511L193 522 326 488Q375 482 410 494L496 531 680 545 847 576"/>
+            </g>
+            <g class="labels">
+              <text x="133" y="80">白云区</text><text x="357" y="109" class="landmark">白云山</text>
+              <text x="84" y="237">荔湾区</text><text x="249" y="215">越秀区</text>
+              <text x="462" y="224">天河区</text><text x="679" y="201">黄埔区</text>
+              <text x="297" y="370">海珠区</text><text x="317" y="496">番禺区</text>
+              <text x="282" y="325" class="river" transform="rotate(10 282 325)">珠江</text>
+              <text x="464" y="408" class="river" transform="rotate(-13 464 408)">后航道</text>
+            </g>
+          </svg>
+        </div>
+        <div class="pins"></div>
+      </div>
+      <div class="map-tools"></div>
+      <div class="map-card" hidden></div>
+      <div class="map-bottom"></div>
+    </div>
+  </template>
   <header class="top">
     <div class="brand row"><span class="logo" data-icon="bolt"></span>穗充网联 <small>广州公共充电与统一清分平台</small></div>
     <nav id="views" class="segment" aria-label="视图切换">
-      <button data-view="split" class="on">双端同屏</button>
-      <button data-view="customer">车主端</button>
-      <button data-view="enterprise">企业端</button>
+      <button data-view="split" class="on"><span data-icon="grid"></span>双端同屏</button>
+      <button data-view="customer"><span data-icon="user"></span>车主端</button>
+      <button data-view="enterprise"><span data-icon="shop"></span>企业端</button>
     </nav>
-    <div class="row tools"><small id="sync">同步中</small><button id="reset" hidden>重置演示</button></div>
+    <div class="row tools"><small id="sync">同步中</small><button id="reset" hidden><span data-icon="refresh"></span>重置演示</button></div>
   </header>
   <main id="stage" data-view="split">
     <section id="customer" aria-label="车主端">
@@ -30,29 +93,12 @@
             <input id="keyword" type="search" aria-label="搜索场站" placeholder="搜索场站、区域或地址">
           </label>
           <div class="map">
-            <div class="between toolbar">
-              <div class="row">
-                <button data-do="plus" aria-label="放大">＋</button>
-                <button data-do="minus" aria-label="缩小">−</button>
-                <button data-do="home" data-icon="focus" title="复位" aria-label="复位"></button>
-              </div>
-              <button class="row" data-do="layer"><span data-icon="layer"></span><span id="layer-name">清爽卡通</span></button>
-            </div>
-            <svg id="gz-map-svg" viewBox="0 0 420 260" xmlns="http://www.w3.org/2000/svg" aria-label="广州充电地图">
-              <defs>
-                <linearGradient id="green" x2="0%" y2="100%"><stop stop-color="#13b780"/><stop offset="1" stop-color="#007754"/></linearGradient>
-                <linearGradient id="amber" x2="0%" y2="100%"><stop stop-color="#ffad23"/><stop offset="1" stop-color="#c65b06"/></linearGradient>
-              </defs>
-              <g id="map-pan-group">
-                <image id="gz-map-bg-img" href="/assets/gz_cartoon_map.png" x="0" y="0" width="420" height="260" preserveAspectRatio="none" />
-                <g id="map-pins-layer"></g>
-              </g>
-            </svg>
+            <div id="car-map"></div>
             <div id="summary" class="between"></div>
           </div>
           <nav id="filters" class="between" aria-label="场站筛选">
-            <button class="on" data-filter="all">全部</button><button data-filter="no_queue">免排队</button>
-            <button data-filter="low_price">低价优先</button><button data-filter="free_parking">免费停车</button>
+            <button class="on" data-filter="all">全部</button><button data-filter="no_queue"><span data-icon="bolt"></span>免排队</button>
+            <button data-filter="low_price"><span data-icon="wallet"></span>低价优先</button><button data-filter="free_parking"><span data-icon="parking"></span>免费停车</button>
           </nav>
           <div id="stations" class="stack"></div>
         </div>
@@ -73,34 +119,12 @@
         <div class="welcome">
           <div class="scene">
             <div><span class="tag">穗充网联 · 企业端</span><h1>企业工作台</h1></div>
-            <svg viewBox="0 0 440 166" aria-hidden="true">
-              <defs>
-                <linearGradient id="sky" x2="0%" y2="100%"><stop stop-color="#8fded3"/><stop offset="1" stop-color="#e0faf6"/></linearGradient>
-                <linearGradient id="car" x2="0%" y2="100%"><stop stop-color="white"/><stop offset=".68" stop-color="#e8fffc"/><stop offset="1" stop-color="#92cbc8"/></linearGradient>
-                <linearGradient id="glass" x2="85%" y2="100%"><stop stop-color="#294c67"/><stop offset="1" stop-color="#0a293e"/></linearGradient>
-              </defs>
-              <circle cx="264" cy="104" r="92" fill="#fff" opacity=".46"/>
-              <path fill="url(#sky)" d="M4 141v-20h14V99h17v15h14V83h21v20h8V56h13v45h8V78h18v44h8V96h19v14h9V71l22-7v52h11V89h19v21h56V73h18V51h18v57h39V86h19v20h13V64h23v50h12V79h14v20h23v47Z"/>
-              <g stroke="#49b9b1" fill="none" stroke-width="2">
-                <path d="M108 124Q134 61 110 35h32q-29 34-1 89m-15-89V11m-12 113q13-48 23-89m-7 89q3-47-15-89m6 89q-3-47 10-89m5 89q-7-42-16-89"/>
-                <ellipse cx="126" cy="35" rx="16" ry="3" fill="white"/>
-              </g>
-              <path fill="#89dbcd" d="M0 152q150-60 440-29v43H0Z"/>
-              <path fill="#cdf5e9" d="M0 166q213-55 440-32v32"/>
-              <ellipse cx="262" cy="146" rx="150" ry="10" fill="#357b81" opacity=".21"/>
-              <path d="M389 70q23 2 17 43t-22 1" stroke="#18374c" stroke-width="5" fill="none"/>
-              <rect x="345" y="31" width="48" height="111" rx="10" fill="#45928a"/>
-              <rect x="340" y="31" width="45" height="111" rx="9" fill="url(#car)"/>
-              <rect x="345" y="38" width="35" height="54" rx="6" fill="url(#glass)"/>
-              <path d="M366 44l-14 23h10l-4 17 16-25h-10Z" fill="#5ff1b9"/>
-              <path d="M339 64c-24 0 2 73-34 63" stroke="#163248" stroke-width="5" fill="none"/>
-              <path d="M138 133l4-26 37-11 35-25q15-9 60-6l27 26 13 5 7 33-7 9H146Z" fill="url(#car)" stroke="#69bbae"/>
-              <path d="M191 96l29-22q12-6 50-4l19 23Z" fill="url(#glass)"/>
-              <path d="M248 70l-4 26m-21 3-2 28h45m12-28h-10m-29 1h-10" stroke="#90c9c5" stroke-width="3" fill="none"/>
-              <path d="M138 116l30 4 11-9-38 1Z" fill="#21475b"/><path d="M143 113h28" stroke="white" stroke-width="3"/>
-              <path d="M307 101h10l2 9h-9Z" fill="#ff8864"/>
-              <g fill="#234457" stroke="#142d40" stroke-width="4"><circle cx="193" cy="134" r="17"/><circle cx="292" cy="134" r="17"/></g>
-              <g fill="#bbdadc" stroke="#739497" stroke-width="3"><circle cx="193" cy="134" r="9"/><circle cx="292" cy="134" r="9"/></g>
+            <svg viewBox="0 0 440 166" aria-hidden="true" fill="none" stroke="currentColor">
+              <g opacity=".24"><path d="M0 157H440M6 146H440M23 129H440M40 102H440M94 65H440M202 18H440M150 0L14 166M236 0L170 166M312 0V166M356 0L431 166"/></g>
+              <path d="M50 147H83V109H99V76H122V147H140V92H164V147H196V62L210 39L220 62V147H232V103H265V147H312V98H329V147H352V70H375V147H399V94H440V166H50" fill="#ffffff80" stroke-width="1.5"/>
+              <path d="M260 148Q300 80 270 39H301Q273 81 311 148M280 39V13M269 148L292 39M300 148L278 39M267 41H305" stroke-width="2"/>
+              <path d="M15 145H128L148 126H173L183 93L191 150L202 132H263L282 116H339L356 92H440" stroke="#059669" stroke-width="3"/>
+              <g fill="#059669" stroke="white" stroke-width="3"><circle cx="148" cy="126" r="6"/><circle cx="282" cy="116" r="6"/><circle cx="356" cy="92" r="6"/></g>
             </svg>
           </div>
           <div class="gate-body stack">
@@ -110,7 +134,7 @@
             <form data-form="login" class="login">
               <input name="username" aria-label="企业账号" autocomplete="username" value="hq_admin" required>
               <input name="password" aria-label="密码" type="password" autocomplete="current-password" value="admin123" required>
-              <button class="primary">登录</button>
+              <button class="primary"><span data-icon="user"></span>登录</button>
             </form>
           </div>
         </div>
@@ -119,6 +143,13 @@
         <div class="between" id="desk-head"></div>
         <div id="kpis"></div>
         <nav id="tabs" aria-label="企业端导航"></nav>
+        <div id="overview" class="scroll" hidden>
+          <nav id="health-filters" aria-label="按健康状态筛选"></nav>
+          <div class="network">
+            <div id="network-map"></div>
+            <aside id="alarms" class="card"></aside>
+          </div>
+        </div>
         <div id="content" class="scroll"></div>
       </div>
       <div class="shade" hidden><section class="sheet" role="dialog" aria-modal="true"></section></div>

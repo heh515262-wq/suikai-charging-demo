@@ -39,14 +39,17 @@ def route(state, method, path, query, authorization, body):
 
     enterprise = path.startswith("/api/enterprise/")
     customer = path.startswith(("/api/customer/", "/api/orders/")) or path == "/api/queue"
-    authed_common = path in ("/api/auth/me", "/api/auth/logout")
+    revoke = re.fullmatch(r"/api/auth/sessions/([^/]+)/revoke", path)
+    authed_common = revoke or path in ("/api/auth/me", "/api/auth/logout", "/api/auth/password",
+                                      "/api/auth/sessions")
     is_reset = path == "/api/demo/reset"
     if not (enterprise or customer or authed_common or is_reset):
         raise ApiError(404, "接口不存在")
     scheme, _, token = authorization.partition(" ")
-    user = state.sessions.get(token)
-    if scheme.lower() != "bearer" or not user:
+    session = state.sessions.get(token)
+    if scheme.lower() != "bearer" or not session:
         raise ApiError(401, "请先登录或重新登录")
+    user = session["user"]
     if is_reset:
         require_role(user, "hq_admin")
     if enterprise:
@@ -57,6 +60,8 @@ def route(state, method, path, query, authorization, body):
     if method == "GET":
         if path == "/api/auth/me":
             return {"user": user}
+        if path == "/api/auth/sessions":
+            return state.devices(user, token)
         if path == "/api/customer/state":
             return state.customer_state(user["id"])
         if path == "/api/enterprise/dashboard":
@@ -64,6 +69,10 @@ def route(state, method, path, query, authorization, body):
     if method == "POST":
         if is_reset:
             return state.reset()
+        if path == "/api/auth/password":
+            return state.change_password(user, body)
+        if revoke:
+            return state.revoke(user, revoke[1])
         if path == "/api/auth/logout":
             del state.sessions[token]
             return {"loggedOut": True}
@@ -190,11 +199,11 @@ if __name__ == "__main__":
         probe_host = "127.0.0.1" if args.host in ("0.0.0.0", "") else args.host
         try:
             with urlopen(f"http://{probe_host}:{args.port}/api/scan?code=4401060101", timeout=1.5) as resp:
-                ok_v2 = resp.status == 200 and b'"ok": true' in resp.read()
+                ok_v3 = resp.status == 200 and b'"healthStatus"' in resp.read()
         except Exception:
-            ok_v2 = False
-        if ok_v2:
-            print(f"新版 V2 演示服务已在运行中，请直接在浏览器访问 http://{probe_host}:{args.port}", flush=True)
+            ok_v3 = False
+        if ok_v3:
+            print(f"新版 V3 演示服务已在运行中，请直接在浏览器访问 http://{probe_host}:{args.port}", flush=True)
             raise SystemExit(0)
         print(
             f"端口 {args.port} 已被旧版演示窗口或其他程序占用！请先关闭旧的黑色命令行窗口后再重新双击启动。",
