@@ -12,7 +12,7 @@ def telemetry(rating, soc):
         elif soc < 80:
             power = 95.0 + (80 - soc) * 2.0
         else:
-            power = 24.0 + (99 - soc) * 3.5
+            power = max(12.0, 24.0 + (99 - soc) * 3.5)
         power = min(rating, round(power, 1))
         voltage = round(640.0 + soc * 1.1, 1)
     return dict(livePowerKw=power, voltageV=voltage, currentA=round(power * 1000 / voltage, 1))

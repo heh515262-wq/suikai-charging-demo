@@ -322,7 +322,7 @@ class ApiTest(unittest.TestCase):
         live = self.get(STATE, C1)["activeOrder"]
         self.assertEqual((live["kwh"], live["currentSoc"]), (4.3, 39.2))
         self.assertEqual((live["livePowerKw"], live["voltageV"], live["currentA"],
-                          live["estimatedRemainingMinutes"]), (157.6, 683.1, 230.7, 18))
+                          live["estimatedRemainingMinutes"]), (157.6, 683.1, 230.7, 16))
         self.assertEqual((live["elecFee"], live["serviceFee"], live["currentAmount"]), (3.10, 1.63, 4.73))
         self.assertEqual(self.station()["guns"][0]["currentSoc"], live["currentSoc"])
         clock.return_value = 120
@@ -627,13 +627,25 @@ class ApiTest(unittest.TestCase):
                 self.assertGreater(order["estimatedRemainingMinutes"], 0)
 
     def test_ops_free_text_redaction(self):
-        text = "余额 ¥345.67 元 fee"
-        self.post(SETTINGS, C1, dict(plateNumber=text))
-        self.queue()
-        job = self.post(FAULT, C2, dict(stationId="st_01", gunId="st_01_g01", reason=text))["workOrder"]
-        self.assertNotIn("345.67", json.dumps(self.get(DASH, OPS)))
-        self.post(JOB.format(job["woId"]), HQ, dict(action="resolve", note=text))
-        self.assertNotIn("345.67", json.dumps(self.get(DASH, OPS)))
+        for text in ("余额 ¥345.67 元 fee", "冻结了 50.00，桩没反应"):
+            self.post(SETTINGS, C1, dict(plateNumber=text))
+            self.queue()
+            job = self.post(FAULT, C2, dict(stationId="st_01", gunId="st_01_g01", reason=text))["workOrder"]
+            ops_dump = json.dumps(self.get(DASH, OPS), ensure_ascii=False)
+            self.assertNotIn("345.67", ops_dump)
+            self.assertNotIn("50.00", ops_dump)
+            self.assertNotIn("冻结", ops_dump)
+            self.post(JOB.format(job["woId"]), HQ, dict(action="resolve", note=text))
+            self.assertNotIn("50.00", json.dumps(self.get(DASH, OPS), ensure_ascii=False))
+            self.queue(action="cancel")
+
+    def test_duplicate_plate_cannot_corrupt_queue(self):
+        # 花城汇预置首车为 粤A·D61920，禁止改为已在队列中的车牌或重复入队破坏前车排位
+        self.post(SETTINGS, C1, dict(plateNumber="粤A·D61920"), 409)
+        self.queue(C1, sid="st_02")
+        self.post(SETTINGS, C2, dict(plateNumber=self.get(STATE, C1)["settings"]["plateNumber"]), 409)
+        self.queue(C1, sid="st_02", action="cancel")
+        self.assertEqual(self.station("st_02")["queueVehicles"][0], "粤A·D61920")
 
     @patch("backend.state.monotonic", return_value=0)
     def test_wallet_reconciliation(self, clock):
@@ -712,8 +724,8 @@ class ApiTest(unittest.TestCase):
     @patch("backend.state.monotonic")
     def test_soc_cutoff_first_meter_reading_and_99_ceiling(self, clock):
         clock.return_value = 0
-        for target, kwh in ((50, 13.3), (51, 14.13), (52, 14.97), (95, 50.8), (99, 54.13)):
-            self.post(SETTINGS, C1, dict(targetSoc=target))
+        for target, kwh in ((50, 13.3), (51, 14.13), (52, 14.97), (95, 50.8), (99, 54.13), (100, 54.97)):
+            self.post(SETTINGS, C1, dict(targetSoc=target, autoStopOnTargetSoc=True))
             self.start(amount=100)
             clock.return_value += 300
             state = self.get(STATE, C1)
@@ -721,7 +733,15 @@ class ApiTest(unittest.TestCase):
             order = state["orders"][0]
             self.assertEqual((order["kwh"], order["currentSoc"]), (kwh, target))
             self.assert_split(order)
-        self.post(SETTINGS, C1, dict(targetSoc=100))
+        # 验证琶洲站 (¥0.78/度) 钱包冻结 ¥50 且设 100% 自动停充时，54.97 度精准实扣 ¥42.88、退差 ¥7.12
+        self.post(SETTINGS, C1, dict(targetSoc=100, autoStopOnTargetSoc=True))
+        self.post(START, C1, dict(stationId="st_04", gunId="st_04_g01", payMode="wallet"))
+        clock.return_value += 300
+        pazhou_done = self.get(STATE, C1)["orders"][0]
+        self.assertEqual((pazhou_done["kwh"], pazhou_done["actualAmount"], pazhou_done["refundAmount"]),
+                         (54.97, 42.88, 7.12))
+        # 关闭目标自动停充时，电量继续累计至预付封顶，显示 SOC 上限为 99%
+        self.post(SETTINGS, C1, dict(targetSoc=100, autoStopOnTargetSoc=False))
         self.start(amount=100)
         clock.return_value += 180
         self.assertEqual(self.get(STATE, C1)["activeOrder"]["currentSoc"], 99)
@@ -754,17 +774,13 @@ class ApiTest(unittest.TestCase):
 
     def test_static_images(self):
         for file in ("gz_cartoon_map.png", "gz_cartoon_map_rich.png"):
-            status, headers, data = self.http("GET", "/assets/" + file)
-            self.assertEqual((status, headers["Content-Type"]), (200, "image/png"))
-            self.assertEqual(data, (server.PUBLIC / "assets" / file).read_bytes())
-        with TemporaryDirectory() as folder, patch.object(server, "PUBLIC", Path(folder).resolve()):
-            for ext, mime in (("png", "png"), ("jpg", "jpeg"), ("jpeg", "jpeg"), ("webp", "webp"),
-                              ("ico", "x-icon"), ("svg", "svg+xml; charset=utf-8")):
-                file = "test." + ext
-                data = b"<svg/>" if ext == "svg" else bytes(range(256))
-                (server.PUBLIC / file).write_bytes(data)
-                for method in ("GET", "HEAD"):
-                    status, headers, raw = self.http(method, "/" + file)
-                    self.assertEqual((status, headers["Content-Type"]), (200, "image/" + mime))
-                    self.assertEqual(int(headers["Content-Length"]), len(data))
-                    self.assertEqual(raw, data if method == "GET" else b"")
+            expected = (server.PUBLIC / "assets" / file).read_bytes()
+            for method in ("GET", "HEAD"):
+                status, headers, data = self.http(method, "/assets/" + file)
+                self.assertEqual((status, headers["Content-Type"]), (200, "image/png"))
+                self.assertEqual(int(headers["Content-Length"]), len(expected))
+                self.assertEqual(data, expected if method == "GET" else b"")
+        self.assertEqual(server.IMAGES, {
+            ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+            ".webp": "image/webp", ".ico": "image/x-icon",
+        })

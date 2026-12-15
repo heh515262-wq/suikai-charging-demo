@@ -36,7 +36,7 @@
 
 ### 3.2 充电枪与场站实时功率遥测计算规则（四端通用硬件字段）
 - 每把枪对象固定包含：
-  - `gunId`, `gunCode`（10位编码如 `"4401060101"`）, `label`, `type` (`"fast"|"slow"`), `powerKw`（额定功率：快充 `180`，慢充 `7`）, `status` (`"idle"|"charging"|"fault"`), `currentSoc`（在充时为 `35~99` 的数值，非在充为 `null`）, `faultReason`
+  - `gunId`, `gunCode`（10位编码如 `"4401060101"`）, `label`, `type` (`"fast"|"slow"`), `powerKw`（额定功率：快充 `180`，慢充 `7`）, `status` (`"idle"|"charging"|"fault"`), `currentSoc`（在充时为 `35~99` 的数值，开启 100% 目标自动停充到达终点结算瞬间可达 `100`，非在充为 `null`）, `faultReason`
   - **新增实时电参字段**：
     - `livePowerKw`：非 `"charging"` 时固定为 `0.0`；`"charging"` 时：慢充固定为 `6.6`；快充随 `soc = currentSoc` 模拟真实 BMS 功率曲线：`soc < 55` 为 `round(145.0 + (55 - soc) * 0.8, 1)`，`55 <= soc < 80` 为 `round(95.0 + (80 - soc) * 2.0, 1)`，`soc >= 80` 为 `round(24.0 + (99 - soc) * 3.5, 1)`（上限不超过 `powerKw`）。
     - `voltageV`：非 `"charging"` 为 `0`；慢充为 `220.0`；快充为 `round(640.0 + soc * 1.1, 1)`。

@@ -150,6 +150,10 @@ class State:
             raise ApiError(400, "开关值必须是布尔值")
         if uid in self.tickets and settings["plateNumber"] != user["plateNumber"]:
             raise ApiError(409, "排队期间不能修改车牌")
+        if settings["plateNumber"] != user["plateNumber"] and any(
+            settings["plateNumber"] in s["queueVehicles"] for s in self.stations.values()
+        ):
+            raise ApiError(409, "该车牌已在排队队列中")
         self.settings[uid] = settings
         for session in self.sessions.values():
             if session["id"] == uid:
@@ -186,6 +190,8 @@ class State:
             raise ApiError(400, "排队操作无效")
         if uid in self.active or uid in self.tickets:
             raise ApiError(409, "您已在排队或充电中")
+        if any(user["plateNumber"] in s["queueVehicles"] for s in self.stations.values()):
+            raise ApiError(409, "该车牌已在排队队列中")
         if station_view(station)["freeTotalGuns"]:
             raise ApiError(400, "该站有空闲枪，无需排队")
         self.queue_serial[sid] += 1
@@ -243,7 +249,7 @@ class State:
         # 从起点计量，并按预付金额物理断电上限封顶电量，避免延迟查询导致过充挤占服务费分账。
         raw_kwh = dec("0.8") + dec(max(0, monotonic() - started)) * dec("0.35")
         limit = cutoff_kwh(order)
-        if order["autoStopOnTargetSoc"] and order["targetSoc"] <= 99:
+        if order["autoStopOnTargetSoc"]:
             limit = min(limit, target_kwh(order["targetSoc"]))
         # 中途调低目标时，已经交付的电量不回退。
         kwh = max(order["kwh"], min(raw_kwh, limit))

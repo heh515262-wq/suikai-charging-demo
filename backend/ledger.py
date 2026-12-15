@@ -64,9 +64,10 @@ def meter(order, kwh):
     actual = min(dec(order["prepayAmount"]), elec + service)
     elec = min(elec, actual)
     soc = 35 + max(0, kwh - Decimal("0.8")) * Decimal("1.2")
+    soc_cap = 100 if (order.get("autoStopOnTargetSoc") and order.get("targetSoc") == 100) else 99
     order.update(
         kwh=float(kwh),
-        currentSoc=float(min(99, soc.quantize(CENT, rounding=ROUND_HALF_UP))),
+        currentSoc=float(min(soc_cap, soc.quantize(CENT, rounding=ROUND_HALF_UP))),
         elecFee=float(elec),
         serviceFee=float(actual - elec),
         currentAmount=float(actual),
@@ -76,10 +77,15 @@ def meter(order, kwh):
 def live_meter(order, kwh, capacity):
     meter(order, kwh)
     order.update(telemetry(order["ratedPowerKw"], order["currentSoc"]))
-    target = order["targetSoc"] if order["autoStopOnTargetSoc"] else 100
-    remaining = max(0, target - order["currentSoc"]) * capacity / 100
-    # 预计时间按当前功率和模拟 85% 入电效率估算，独立于演示加速时钟。
-    order["estimatedRemainingMinutes"] = ceil(60 * remaining / (order["livePowerKw"] * 0.85))
+    stop_kwh = cutoff_kwh(order)
+    if order["autoStopOnTargetSoc"]:
+        stop_kwh = min(stop_kwh, target_kwh(order["targetSoc"]))
+    stop_soc = min(100 if (order["autoStopOnTargetSoc"] and order["targetSoc"] == 100) else 99,
+                   float((35 + max(Decimal("0"), dec(stop_kwh) - Decimal("0.8")) * Decimal("1.2")).quantize(CENT, rounding=ROUND_HALF_UP)))
+    effective_target = min(order["targetSoc"], stop_soc) if order["autoStopOnTargetSoc"] else stop_soc
+    remaining = max(0, effective_target - order["currentSoc"]) * capacity / 100
+    # 预计时间按先触发的停充终点（目标电量或预付上限）与当前功率估算。
+    order["estimatedRemainingMinutes"] = ceil(60 * remaining / (order["livePowerKw"] * 0.85)) if remaining > 0 else 0
 
 
 def settle(order, ended_at):
