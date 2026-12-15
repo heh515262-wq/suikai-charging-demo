@@ -574,7 +574,9 @@ function identify(code) {
   });
 }
 function confirmGun(s) {
-  const g = s.gun, wallet = car.data?.wallet, mode = car.data?.settings.defaultPayMode || "wallet";
+  const g = s.gun, wallet = car.data?.wallet, settings = car.data?.settings;
+  const mode = settings?.defaultPayMode || "wallet";
+  const needPwd = Boolean(wallet && settings && settings.passwordlessPay === false);
   sheet(car, "confirm", "确认枪口", `<div class="stack">
     <div class="between"><h3>${s.stationName}</h3>${stateTag(g)}</div>
     ${line(g.label + " · " + g.gunCode, g.powerKw + " kW")}
@@ -583,12 +585,22 @@ function confirmGun(s) {
     ${g.status !== "idle" ? `<b>${g.status === "fault" ? escapeHtml(g.faultReason) : kw(g.livePowerKw) + " · SOC " + g.currentSoc + "%"}</b>
       ${button("scan","重新扫码","","primary")}` : wallet ? `
       <form data-form="start" class="stack">
-        <input type="hidden" name="stationId" value="${s.stationId}"><input type="hidden" name="gunId" value="${g.gunId}"><input type="hidden" name="expectedTotalPrice" value="${s.totalPrice}">
+        <input type="hidden" name="stationId" value="${s.stationId}"><input type="hidden" name="gunId" value="${g.gunId}"><input type="hidden" name="expectedTotalPrice" value="${s.totalPrice}"><input type="hidden" name="expectedElecPrice" value="${s.elecPrice}"><input type="hidden" name="expectedServicePrice" value="${s.servicePrice}">
         <label class="choice"><input type="radio" name="payMode" value="wallet" ${mode === "wallet" ? "checked" : ""}>钱包余额支付 <b>${money(wallet.balance)}</b></label>
         <label class="choice"><input type="radio" name="payMode" value="prepay" ${mode === "prepay" ? "checked" : ""}>单次预付 <b>¥50</b></label>
+        ${needPwd ? `<label id="pay-pwd-box" ${mode !== "wallet" ? "hidden" : ""}>支付密码验证（已关闭免密支付）<input type="password" name="payPassword" placeholder="请输入登录密码确认扣款" autocomplete="current-password" ${mode === "wallet" ? "required" : ""}></label>` : ""}
         <button class="primary">${icon("bolt")}启动充电</button>
       </form>` : button("loginGun","登录并继续",g.gunCode,"primary")}
     </div>`);
+  if (needPwd) {
+    $$('input[name="payMode"]', $(".sheet", car.root)).forEach(r => r.onchange = () => {
+      const box = $("#pay-pwd-box"), inp = $('input[name="payPassword"]', box);
+      const useWallet = r.value === "wallet" && r.checked;
+      box.hidden = !useWallet;
+      inp.required = useWallet;
+      if (!useWallet) inp.value = "";
+    });
+  }
 }
 
 
@@ -974,7 +986,12 @@ function handleForm(p, form) {
     case "code": return identify(fields.code);
     case "start":
       fields.expectedTotalPrice = Number(fields.expectedTotalPrice);
-      if (fields.payMode === "prepay") fields.prepayAmount = 50;
+      fields.expectedElecPrice = Number(fields.expectedElecPrice);
+      fields.expectedServicePrice = Number(fields.expectedServicePrice);
+      if (fields.payMode === "prepay") {
+        fields.prepayAmount = 50;
+        delete fields.payPassword;
+      }
       return submit(car,"/api/orders/start", fields, () => customerTab("active"));
     case "password":
       return exclusive(car,async current => {

@@ -630,17 +630,15 @@ class ApiTest(unittest.TestCase):
                 self.assertGreater(order["estimatedRemainingMinutes"], 0)
 
     def test_ops_free_text_redaction(self):
-        for text in ("余额 ¥345.67 元 fee", "冻结了 50.00，桩没反应", "付了五十块，充电枪没反应"):
+        for text in ("余额 ¥345.67 元 fee", "冻结了 50.00，桩没反应", "付了五十块，充电枪没反应", "扫码显示 1.10 每度"):
             self.post(SETTINGS, C1, dict(plateNumber=text))
             self.queue()
             job = self.post(FAULT, C2, dict(stationId="st_01", gunId="st_01_g01", reason=text))["workOrder"]
             ops_dump = json.dumps(self.get(DASH, OPS), ensure_ascii=False)
-            self.assertNotIn("345.67", ops_dump)
-            self.assertNotIn("50.00", ops_dump)
-            self.assertNotIn("冻结", ops_dump)
-            self.assertNotIn("五十块", ops_dump)
+            for forbidden in ("345.67", "50.00", "冻结", "五十块", "1.10"):
+                self.assertNotIn(forbidden, ops_dump)
             self.post(JOB.format(job["woId"]), HQ, dict(action="resolve", note=text))
-            self.assertNotIn("50.00", json.dumps(self.get(DASH, OPS), ensure_ascii=False))
+            self.assertNotIn("1.10", json.dumps(self.get(DASH, OPS), ensure_ascii=False))
             self.queue(action="cancel")
 
     def test_duplicate_plate_cannot_corrupt_queue(self):
@@ -651,9 +649,21 @@ class ApiTest(unittest.TestCase):
         self.post(SETTINGS, C2, dict(plateNumber="粤AD88621"), 409)
         self.queue(C1, sid="st_02", action="cancel")
         self.assertEqual(self.station("st_02")["queueVehicles"][0], "粤A·D61920")
-        # 校验扫码确认期间商家调价触发 409 重新确认保护
+        # 校验扫码确认期间商家调价（含总价相同但电费/服务费拆分变更）均触发 409 重新确认保护
         self.post(START, C1, dict(stationId="st_01", gunId="st_01_g01", payMode="wallet",
                                   expectedTotalPrice=0.99), 409)
+        self.post(PRICE.format("st_01"), NORTH, dict(elecPrice=0.71, servicePrice=0.39))
+        self.post(START, C1, dict(stationId="st_01", gunId="st_01_g01", payMode="wallet",
+                                  expectedTotalPrice=1.10, expectedElecPrice=0.72,
+                                  expectedServicePrice=0.38), 409)
+        # 校验关闭免密支付后，钱包支付必须校验密码
+        self.post(SETTINGS, C1, dict(passwordlessPay=False))
+        self.post(START, C1, dict(stationId="st_01", gunId="st_01_g01", payMode="wallet"), 403)
+        self.post(START, C1, dict(stationId="st_01", gunId="st_01_g01", payMode="wallet",
+                                  payPassword="wrong"), 403)
+        started = self.post(START, C1, dict(stationId="st_01", gunId="st_01_g01", payMode="wallet",
+                                            payPassword=PASSWORDS[C1]))["order"]
+        self.stop(started, C1)
 
     @patch("backend.state.monotonic", return_value=0)
     def test_wallet_reconciliation(self, clock):

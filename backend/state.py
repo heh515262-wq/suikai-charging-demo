@@ -263,9 +263,20 @@ class State:
             expected_price = money(body, "expectedTotalPrice", 20)
             if expected_price != station["totalPrice"]:
                 raise ApiError(409, "场站电价已变更，请重新确认最新价格后再启动")
+        if "expectedElecPrice" in body:
+            if money(body, "expectedElecPrice", 10) != station["elecPrice"]:
+                raise ApiError(409, "场站电费单价已变更，请重新确认后再启动")
+        if "expectedServicePrice" in body:
+            if money(body, "expectedServicePrice", 10) != station["servicePrice"]:
+                raise ApiError(409, "场站服务费单价已变更，请重新确认后再启动")
         mode = body.get("payMode", "prepay")
         if mode not in ("wallet", "prepay"):
             raise ApiError(400, "扣费方式无效")
+        settings = self.settings[uid]
+        if mode == "wallet" and not settings["passwordlessPay"]:
+            pay_pwd = body.get("payPassword")
+            if not isinstance(pay_pwd, str) or pay_pwd != self.passwords[user["username"]]:
+                raise ApiError(403, "已关闭免密支付，请输入正确的账号密码确认钱包扣款")
         balance = self.wallets[uid]["balance"]
         if mode == "wallet" and "prepayAmount" not in body:
             if balance < 5:
@@ -275,7 +286,6 @@ class State:
             prepaid = money(body, "prepayAmount")
             if mode == "wallet" and prepaid > balance:
                 raise ApiError(400, "钱包余额不足")
-        settings = self.settings[uid]
         sid = station["id"]
         if self.tickets.get(uid, {}).get("stationId") == sid:
             self.cancel_ticket(uid, station)
