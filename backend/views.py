@@ -1,11 +1,31 @@
 """从同一份实时明细构建场站和按角色隔离的看板。"""
 
+import re
+
 from .ledger import subledger, total
+from .power import gun_view, power_summary
 from .seed import MERCHANTS
 
 
+FINANCE = re.compile(r"price|amount|fee|revenue|balance|ledger|settle|withdraw|[¥￥元]|"
+                     r"分账|金额|余额|价格|电价|收费|费用|电费|服务费|账本|营收|提现|清分|退款|充值|支付", re.I)
+
+
+def ops_text(value):
+    # 工单和车牌来自用户输入，按整段隐藏，避免只移除货币符号而留下金额。
+    return "已隐藏" if value and FINANCE.search(value) else value
+
+
+def ops_gun(gun):
+    return dict(gun_view(gun), faultReason=ops_text(gun["faultReason"]))
+
+
+def ops_job(job):
+    return dict(job, faultReason=ops_text(job["faultReason"]), resolvedNote=ops_text(job["resolvedNote"]))
+
+
 def station_view(station, hardware_only=False):
-    guns = station["guns"]
+    guns = [ops_gun(g) if hardware_only else gun_view(g) for g in station["guns"]]
     fast = sum(g["type"] == "fast" for g in guns)
     idle = [g for g in guns if g["status"] == "idle"]
     free = len(idle)
@@ -20,10 +40,12 @@ def station_view(station, hardware_only=False):
     if hardware_only:
         # 白名单避免运维端带出分时价格、提示中的金额或后续新增的财务字段。
         fields = ("id", "name", "merchantId", "merchantName", "district", "address",
-                  "distanceKm", "lat", "lng", "guns", "queueVehicles")
+                  "distanceKm", "lat", "lng")
         result = {k: station[k] for k in fields}
+        result["queueVehicles"] = [ops_text(v) for v in station["queueVehicles"]]
     else:
         result = station.copy()
+    result.update(guns=guns, **power_summary(guns, "livePowerKw", "powerKw"))
     result.update(statusTag=tag, freeFastGuns=free_fast, totalFastGuns=fast,
                   freeSlowGuns=free - free_fast, totalSlowGuns=len(guns) - fast,
                   freeTotalGuns=free, totalGuns=len(guns), faultGuns=faults,
@@ -34,7 +56,7 @@ def station_view(station, hardware_only=False):
 
 def public_stations(stations, mode, keyword):
     rows = [station_view(s) for s in stations
-            if keyword in s["name"] or keyword in s["district"]]
+            if any(keyword in s[key] for key in ("name", "district", "address"))]
     if mode == "no_queue":
         rows = [s for s in rows if s["freeTotalGuns"]]
     elif mode == "free_parking":
@@ -45,6 +67,8 @@ def public_stations(stations, mode, keyword):
                    totalGuns=sum(s["totalGuns"] for s in rows),
                    queuingStationCount=sum(s["statusTag"] == "queuing" for s in rows),
                    totalQueuingCars=sum(s["queueCount"] for s in rows))
+    summary.update(totalLivePowerKw=round(sum(s["totalLivePowerKw"] for s in rows), 1),
+                   ratedCapacityKw=sum(s["ratedCapacityKw"] for s in rows))
     return dict(stations=rows, summary=summary)
 
 
@@ -61,9 +85,11 @@ def dashboard(state, user):
                    faultGuns=sum(s["faultGuns"] for s in stations),
                    totalQueuingCars=sum(s["queueCount"] for s in stations),
                    openWorkOrderCount=sum(w["status"] != "resolved" for w in jobs))
+    metrics.update(power_summary(stations, "totalLivePowerKw", "ratedCapacityKw"))
     result = dict(roleView=role, metrics=metrics, stations=stations, workOrders=jobs,
                   clearingLedger=None)
     if role == "ops":
+        result["workOrders"] = [ops_job(job) for job in jobs]
         return result
 
     records = [r for r in state.records if r["stationId"] in visible]

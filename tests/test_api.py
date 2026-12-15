@@ -4,7 +4,10 @@ import json
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal, ROUND_HALF_UP
 from http.client import HTTPConnection
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from urllib.parse import urlencode
 
@@ -21,6 +24,8 @@ ENT = "/api/enterprise"
 DASH = ENT + "/dashboard"
 WITHDRAW = ENT + "/withdrawals"
 STATE = "/api/customer/state"
+TOPUP = "/api/customer/wallet/topup"
+SETTINGS = "/api/customer/settings"
 QUEUE = "/api/queue"
 START = "/api/orders/start"
 FAULT = "/api/customer/report-fault"
@@ -135,7 +140,7 @@ class ApiTest(unittest.TestCase):
         self.get("/api/auth/me", "expired", 401)
         for path in (DASH, STATE, "/api/auth/me"):
             self.get(path, expected=401)
-        for path in (START, QUEUE, FAULT, WITHDRAW, "/api/auth/logout", "/api/demo/reset"):
+        for path in (START, QUEUE, FAULT, TOPUP, SETTINGS, WITHDRAW, "/api/auth/logout", "/api/demo/reset"):
             self.post(path, expected=401)
 
     def test_forbidden_across_role_boundaries(self):
@@ -146,7 +151,7 @@ class ApiTest(unittest.TestCase):
             self.post(path, C1, expected=403)
         for who in (HQ, NORTH, SOUTH, OPS):
             self.get(STATE, who, 403)
-            for path in (QUEUE, START, "/api/orders/x/stop", FAULT):
+            for path in (QUEUE, START, "/api/orders/x/stop", FAULT, TOPUP, SETTINGS):
                 self.post(path, who, expected=403)
         self.post(PRICE.format("st_01"), OPS, expected=403)
         for who in (HQ, OPS):
@@ -161,7 +166,8 @@ class ApiTest(unittest.TestCase):
     def test_station_seed_and_summary(self):
         result = self.get("/api/stations")
         self.assertEqual(result["summary"], dict(stationCount=7, totalFreeGuns=23, totalGuns=50,
-                                                 queuingStationCount=3, totalQueuingCars=9))
+                                                 queuingStationCount=3, totalQueuingCars=9,
+                                                 totalLivePowerKw=3408.2, ratedCapacityKw=7270))
         stations = result["stations"]
         keys = ("totalFastGuns", "freeFastGuns", "totalSlowGuns", "freeSlowGuns",
                 "chargingGuns", "faultGuns", "queueCount", "totalPrice", "statusTag")
@@ -187,6 +193,7 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(ids(filter="free_parking"), [1, 2, 4, 5, 6, 7])
         self.assertEqual(ids(keyword="天河区", filter="free_parking"), [1, 2])
         self.assertEqual(ids(keyword="会展"), [4])
+        self.assertEqual(ids(keyword="天河路299号"), [1])
         self.assertEqual(ids(keyword="不存在"), [])
         self.get("/api/stations?filter=unknown", expected=400)
 
@@ -217,9 +224,10 @@ class ApiTest(unittest.TestCase):
         data = self.get(DASH, OPS)
         self.assertIsNone(data["clearingLedger"])
         self.assertEqual(set(data["metrics"]), {"stationCount", "totalGuns", "idleGuns", "chargingGuns",
-                                               "faultGuns", "totalQueuingCars", "openWorkOrderCount"})
+                                               "faultGuns", "totalQueuingCars", "openWorkOrderCount",
+                                               "totalLivePowerKw", "ratedCapacityKw", "loadPercent"})
         self.assertEqual(len(data["stations"]), 7)
-        self.assertNotRegex(json.dumps(data["stations"], ensure_ascii=False).lower(),
+        self.assertNotRegex(json.dumps([data["stations"], data["metrics"]], ensure_ascii=False).lower(),
                             "price|amount|fee|revenue|balance|ledger|settle|withdraw|¥|元|分账")
         self.assertEqual({w["stationId"] for w in data["workOrders"]}, {"st_03", "st_07"})
         for job in data["workOrders"]:
@@ -271,7 +279,8 @@ class ApiTest(unittest.TestCase):
                                + split["platformFeeAmount"], 2), row["actualAmount"])
         if "serviceFee" in row:
             self.assertEqual(split["gridElecAmount"], row["elecFee"])
-            self.assertEqual(split["platformFeeAmount"], round(row["serviceFee"] * 0.10, 2))
+            platform = (Decimal(str(row["serviceFee"])) / 10).quantize(Decimal("0.01"), ROUND_HALF_UP)
+            self.assertEqual(split["platformFeeAmount"], float(platform))
             self.assertEqual(row["serviceFee"], round(split["merchantShareAmount"]
                                                       + split["platformFeeAmount"], 2))
 
@@ -312,6 +321,8 @@ class ApiTest(unittest.TestCase):
         clock.return_value = 110
         live = self.get(STATE, C1)["activeOrder"]
         self.assertEqual((live["kwh"], live["currentSoc"]), (4.3, 39.2))
+        self.assertEqual((live["livePowerKw"], live["voltageV"], live["currentA"],
+                          live["estimatedRemainingMinutes"]), (157.6, 683.1, 230.7, 18))
         self.assertEqual((live["elecFee"], live["serviceFee"], live["currentAmount"]), (3.10, 1.63, 4.73))
         self.assertEqual(self.station()["guns"][0]["currentSoc"], live["currentSoc"])
         clock.return_value = 120
@@ -332,13 +343,17 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(self.start()["totalPrice"], 1.23)
 
     @patch("backend.state.monotonic", return_value=1)
-    def test_minimum_kwh_and_fee_cap(self, clock):
+    def test_actual_kwh_and_fee_cap(self, clock):
         for amount in (0.01, 1.08, 1.33, 1.65, 50):
-            done = self.stop(self.start(amount=amount))
-            self.assertEqual(done["kwh"], 1.5)
-            self.assertEqual(done["actualAmount"], min(1.65, amount))
-            self.assertEqual(done["elecFee"], min(1.08, amount))
+            order = self.start(amount=amount)
+            self.assertEqual(order["payMode"], "prepay")
+            self.assertEqual(order["kwh"], 0.01 if amount == 0.01 else 0.8)
+            done = self.stop(order)
+            self.assertEqual(done["kwh"], order["kwh"])
+            self.assertEqual(done["actualAmount"], min(0.88, amount))
+            self.assertEqual(done["elecFee"], min(0.58, amount))
             self.assert_split(done)
+        self.assertEqual(self.get(STATE, C1)["wallet"], dict(balance=128.50, transactions=[]))
 
     @patch("backend.state.monotonic")
     def test_multiple_tariffs_and_merchant_credits(self, clock):
@@ -353,7 +368,8 @@ class ApiTest(unittest.TestCase):
                     clock.return_value += elapsed
                     done = self.stop(order)
                     self.assert_split(done)
-                    expected_kwh = max(1.5, min(round(0.8 + elapsed * 0.35, 2), cutoff_kwh(order)))
+                    raw = Decimal("0.8") + Decimal(str(elapsed)) * Decimal("0.35")
+                    expected_kwh = min(float(raw.quantize(Decimal(".01"), ROUND_HALF_UP)), cutoff_kwh(order))
                     self.assertEqual(done["kwh"], expected_kwh)
                     elec_d, service_d = fee_decimals(done["kwh"], order["elecPrice"], order["servicePrice"])
                     elec, service = float(elec_d), float(service_d)
@@ -409,6 +425,7 @@ class ApiTest(unittest.TestCase):
         self.stop(order, expected=409)
         self.assertEqual(self.get(DASH, NORTH)["metrics"]["orderCount"], count + 1)
         self.assertEqual(self.station()["guns"][0]["status"], "idle")
+        self.post(SETTINGS, C1, dict(autoStopOnTargetSoc=False))
         self.start(amount=100)
         clock.return_value = 184
         self.assertEqual(self.get(STATE, C1)["activeOrder"]["currentSoc"], 99)
@@ -548,3 +565,206 @@ class ApiTest(unittest.TestCase):
         for path in ("/../server.py", "/%2e%2e%2fserver.py", "/..%5Cserver.py", "/C:/test"):
             self.assertEqual(self.http("GET", path)[0], 403)
             self.assertEqual(self.http("HEAD", path)[0], 403)
+
+    def test_scan(self):
+        for code in ("4401060101", "st_01_g01", "SUICHONG://GUN/4401060101"):
+            data = self.get("/api/scan?" + urlencode(dict(code=code)))
+            self.assertEqual(data, dict(
+                stationId="st_01", stationName="天河体育中心超充站", district="天河区",
+                periodLabel="平段", elecPrice=0.72, servicePrice=0.38, totalPrice=1.1,
+                parkingRule="充电免停2小时", gun=self.station()["guns"][0]))
+        for code, status in (("st_03_g04", "fault"), ("st_01_g05", "charging"), ("4401060107", "idle")):
+            self.assertEqual(self.get("/api/scan?code=" + code)["gun"]["status"], status)
+        for query, error in (("", 400), ("?code=%20", 400), ("?code=404", 404), ("?code=14401060101", 404)):
+            self.get("/api/scan" + query, expected=error)
+
+    def assert_power(self, data, public=False):
+        total = capacity = 0
+        for station in data["stations"]:
+            for gun in station["guns"]:
+                soc = gun["currentSoc"]
+                if gun["status"] != "charging":
+                    self.assertIsNone(soc)
+                    power = voltage = amps = 0
+                else:
+                    self.assertTrue(35 <= soc <= 99)
+                    if gun["type"] == "slow":
+                        power, voltage = 6.6, 220
+                    else:
+                        power = round(145 + (55 - soc) * .8 if soc < 55 else
+                                      95 + (80 - soc) * 2 if soc < 80 else 24 + (99 - soc) * 3.5, 1)
+                        voltage = round(640 + soc * 1.1, 1)
+                    amps = round(power * 1000 / voltage, 1)
+                self.assertEqual((gun["livePowerKw"], gun["voltageV"], gun["currentA"]), (power, voltage, amps))
+            live = round(sum(g["livePowerKw"] for g in station["guns"]), 1)
+            rated = sum(g["powerKw"] for g in station["guns"])
+            self.assertEqual((station["totalLivePowerKw"], station["ratedCapacityKw"], station["loadPercent"]),
+                             (live, rated, round(live / rated * 100, 1)))
+            total += live
+            capacity += rated
+        metrics = data["summary" if public else "metrics"]
+        self.assertEqual((metrics["totalLivePowerKw"], metrics["ratedCapacityKw"]), (round(total, 1), capacity))
+        if not public:
+            self.assertEqual(metrics["loadPercent"], round(round(total, 1) / capacity * 100, 1))
+
+    @patch("backend.state.monotonic")
+    def test_live_power_all_roles(self, clock):
+        clock.return_value = 0
+        self.start(amount=100)
+        self.start(C2, gun="g07", amount=100)
+        for sec in (10, 60, 110):
+            clock.return_value = sec
+            self.assert_power(self.get("/api/stations"), public=True)
+            self.assert_power(self.get("/api/stations?filter=no_queue"), public=True)
+            for who in (HQ, NORTH, SOUTH, OPS):
+                self.assert_power(self.get(DASH, who))
+            for who in (C1, C2):
+                order = self.get(STATE, who)["activeOrder"]
+                gun = self.get("/api/scan?code=" + order["gunCode"])["gun"]
+                self.assertEqual(order["ratedPowerKw"], gun["powerKw"])
+                for k in ("currentSoc", "voltageV", "currentA", "livePowerKw"):
+                    self.assertEqual(order[k], gun[k])
+                self.assertGreater(order["estimatedRemainingMinutes"], 0)
+
+    def test_ops_free_text_redaction(self):
+        text = "余额 ¥345.67 元 fee"
+        self.post(SETTINGS, C1, dict(plateNumber=text))
+        self.queue()
+        job = self.post(FAULT, C2, dict(stationId="st_01", gunId="st_01_g01", reason=text))["workOrder"]
+        self.assertNotIn("345.67", json.dumps(self.get(DASH, OPS)))
+        self.post(JOB.format(job["woId"]), HQ, dict(action="resolve", note=text))
+        self.assertNotIn("345.67", json.dumps(self.get(DASH, OPS)))
+
+    @patch("backend.state.monotonic", return_value=0)
+    def test_wallet_reconciliation(self, clock):
+        self.assertEqual(self.get(STATE, C1)["wallet"]["balance"], 128.50)
+        for amount in (0, -1, True, 5000.01, "100", 0.001):
+            self.post(TOPUP, C1, dict(amount=amount), 400)
+        wallet = self.post(TOPUP, C1, dict(amount=100.01))["wallet"]
+        self.assertEqual(wallet["balance"], 228.51)
+        body = dict(stationId="st_01", gunId="st_01_g01", payMode="wallet")
+        self.assertEqual(self.race(START, [C1, C1], body), [200, 409])
+        state = self.get(STATE, C1)
+        order = state["activeOrder"]
+        self.assertEqual((order["payMode"], order["prepayAmount"], state["wallet"]["balance"]),
+                         ("wallet", 50, 178.51))
+        clock.return_value = 10
+        path = f"/api/orders/{order['orderId']}/stop"
+        self.assertEqual(self.race(path, [C1, C1], {}), [200, 409])
+        state = self.get(STATE, C1)
+        done = state["orders"][0]
+        self.assert_split(done)
+        self.assertEqual((done["actualAmount"], done["refundAmount"]), (4.73, 45.27))
+        self.assertEqual(state["wallet"]["balance"], 223.78)
+        transactions = state["wallet"]["transactions"]
+        self.assertEqual([(t["type"], t["direction"], t["amount"], t["balanceAfter"]) for t in transactions],
+                         [("charge_refund", "in", 45.27, 223.78), ("charge_freeze", "out", 50, 178.51),
+                          ("topup", "in", 100.01, 228.51)])
+        self.assertEqual([t["relatedOrderId"] for t in transactions], [order["orderId"]]*2 + [None])
+        record = self.get(DASH, NORTH)["clearingLedger"]["records"][0]
+        self.assertEqual(record["orderId"], order["orderId"])
+        self.assert_split(record)
+        self.assertEqual(self.get(STATE, C2)["wallet"], dict(balance=86, transactions=[]))
+
+    @patch("backend.state.monotonic")
+    def test_wallet_limits_and_no_refund(self, clock):
+        clock.return_value = 0
+        base = dict(stationId="st_01", gunId="st_01_g01")
+        for options in ({}, dict(payMode="other"), dict(payMode="wallet", prepayAmount=86.01),
+                        dict(payMode="wallet", prepayAmount=0), dict(prepayAmount=1.111)):
+            self.post(START, C2, dict(base, **options), 400)
+        base["payMode"] = "wallet"
+        self.post(SETTINGS, C2, dict(autoStopOnTargetSoc=False))
+        self.post(START, C2, dict(base, prepayAmount=80))
+        clock.return_value = 300
+        self.assertEqual(self.post(START, C2, base)["order"]["prepayAmount"], 6)
+        clock.return_value = 600
+        self.post(START, C2, base, 400)
+        wallet = self.get(STATE, C2)["wallet"]
+        self.assertEqual((wallet["balance"], len(wallet["transactions"])), (0, 2))
+
+    @patch("backend.state.monotonic")
+    def test_target_auto_stop_and_settings_in_flight(self, clock):
+        clock.return_value = 0
+        self.post(START, C1, dict(stationId="st_01", gunId="st_01_g01", payMode="wallet"))
+        clock.return_value = 3
+        self.post(SETTINGS, C1, dict(targetSoc=50, autoStopOnTargetSoc=False))
+        clock.return_value = 40
+        live = self.get(STATE, C1)["activeOrder"]
+        self.assertGreater(live["currentSoc"], 50)
+        self.post(SETTINGS, C1, dict(targetSoc=65, autoStopOnTargetSoc=True))
+        self.assertEqual(self.get(STATE, C1)["activeOrder"]["targetSoc"], 65)
+        clock.return_value = 1000
+        self.assertEqual(self.get("/api/scan?code=4401060101")["gun"]["status"], "idle")
+        state = self.get(STATE, C1)
+        self.assertIsNone(state["activeOrder"])
+        done = state["orders"][0]
+        self.assertEqual((done["kwh"], done["currentSoc"], done["actualAmount"]), (25.8, 65, 28.38))
+        self.assert_split(done)
+        self.assertEqual(state["wallet"]["balance"], 100.12)
+        self.assertEqual(state["wallet"]["transactions"][0]["amount"], 21.62)
+        self.assertEqual(self.get(STATE, C1), state)
+        self.start()
+        clock.return_value += 60
+        self.post(SETTINGS, C1, dict(targetSoc=50))
+        self.assertEqual(self.get(STATE, C1)["orders"][0]["kwh"], 21.8)
+
+    @patch("backend.state.monotonic")
+    def test_soc_cutoff_first_meter_reading_and_99_ceiling(self, clock):
+        clock.return_value = 0
+        for target, kwh in ((50, 13.3), (51, 14.13), (52, 14.97), (95, 50.8), (99, 54.13)):
+            self.post(SETTINGS, C1, dict(targetSoc=target))
+            self.start(amount=100)
+            clock.return_value += 300
+            state = self.get(STATE, C1)
+            self.assertIsNone(state["activeOrder"])
+            order = state["orders"][0]
+            self.assertEqual((order["kwh"], order["currentSoc"]), (kwh, target))
+            self.assert_split(order)
+        self.post(SETTINGS, C1, dict(targetSoc=100))
+        self.start(amount=100)
+        clock.return_value += 180
+        self.assertEqual(self.get(STATE, C1)["activeOrder"]["currentSoc"], 99)
+        clock.return_value += 180
+        self.assertEqual(self.get(STATE, C1)["orders"][0]["actualAmount"], 100)
+
+    def test_settings_validation_sessions_queue_reset(self):
+        initial = self.get(STATE, C1)
+        other = self.login(C1)["token"]
+        for patch_body in (dict(targetSoc=49), dict(targetSoc=101), dict(targetSoc=51.5),
+                           dict(batteryCapacityKwh=19), dict(batteryCapacityKwh=201),
+                           dict(defaultPayMode="cash"), dict(autoStopOnTargetSoc="false"), dict(notifyOnQueue=0)):
+            self.post(SETTINGS, C1, patch_body, 400)
+        changes = dict(plateNumber="粤A·D10101", vehicleModel="AION", batteryCapacityKwh=75.5,
+                       targetSoc=100, defaultPayMode="prepay", notifyOnQueue=False)
+        result = self.post(SETTINGS, C1, changes)
+        self.assertEqual(result["settings"], dict(initial["settings"], **changes))
+        self.assertEqual(result["user"]["plateNumber"], changes["plateNumber"])
+        self.tokens[C1] = other
+        self.assertEqual(self.get("/api/auth/me", C1)["user"], result["user"])
+        self.assertEqual(self.login(C1)["user"], result["user"])
+        self.queue()
+        self.post(SETTINGS, C1, dict(plateNumber="粤A·D88888", targetSoc=55), 409)
+        self.assertEqual(self.get(STATE, C1)["settings"], result["settings"])
+        self.post(SETTINGS, C1, dict(targetSoc=50))
+        self.post(TOPUP, C1, dict(amount=5000))
+        self.post("/api/demo/reset", HQ)
+        self.assertEqual(self.get(STATE, C1), initial)
+        self.assertEqual(self.get("/api/auth/me", C1)["user"]["plateNumber"], "粤A·D88621")
+
+    def test_static_images(self):
+        for file in ("gz_cartoon_map.png", "gz_cartoon_map_rich.png"):
+            status, headers, data = self.http("GET", "/assets/" + file)
+            self.assertEqual((status, headers["Content-Type"]), (200, "image/png"))
+            self.assertEqual(data, (server.PUBLIC / "assets" / file).read_bytes())
+        with TemporaryDirectory() as folder, patch.object(server, "PUBLIC", Path(folder).resolve()):
+            for ext, mime in (("png", "png"), ("jpg", "jpeg"), ("jpeg", "jpeg"), ("webp", "webp"),
+                              ("ico", "x-icon"), ("svg", "svg+xml; charset=utf-8")):
+                file = "test." + ext
+                data = b"<svg/>" if ext == "svg" else bytes(range(256))
+                (server.PUBLIC / file).write_bytes(data)
+                for method in ("GET", "HEAD"):
+                    status, headers, raw = self.http(method, "/" + file)
+                    self.assertEqual((status, headers["Content-Type"]), (200, "image/" + mime))
+                    self.assertEqual(int(headers["Content-Length"]), len(data))
+                    self.assertEqual(raw, data if method == "GET" else b"")

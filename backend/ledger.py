@@ -2,7 +2,9 @@
 
 from datetime import datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
+from math import ceil
 
+from .power import telemetry
 from .seed import MERCHANTS
 
 CENT = Decimal("0.01")
@@ -36,34 +38,54 @@ def fee_decimals(kwh, elec_price, service_price):
 
 
 def cutoff_kwh(order):
-    """计算达到预付封顶金额时的精确物理断电电量（0.01 度步进，最低为启动初始 0.80 度）。"""
+    """二分查找价费分别取整后首次达到封顶的 0.01 度读数。"""
     prepaid = rmb_dec(order["prepayAmount"])
     unit_total = dec(order["elecPrice"]) + dec(order["servicePrice"])
-    est_ticks = int((prepaid / unit_total) * 100) if unit_total > 0 else 80
-    ticks = max(80, est_ticks - 120)
-    while True:
-        kwh_val = Decimal(ticks) / Decimal(100)
-        elec, service = fee_decimals(kwh_val, order["elecPrice"], order["servicePrice"])
+    lo, hi = 0, ceil((prepaid + CENT) * 100 / unit_total)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        elec, service = fee_decimals(mid * CENT, order["elecPrice"], order["servicePrice"])
         if elec + service >= prepaid:
-            return float(kwh_val)
-        ticks += 1
+            hi = mid
+        else:
+            lo = mid + 1
+    return lo / 100
+
+
+def target_kwh(target):
+    """按 SOC 与电量均保留两位小数的口径，取首次显示目标值的读数。"""
+    kwh = Decimal("0.8") + (target - 35) / Decimal("1.2")
+    return float(kwh.quantize(CENT, rounding=ROUND_HALF_UP))
 
 
 def meter(order, kwh):
-    kwh_clean = float(dec(kwh).quantize(CENT, rounding=ROUND_HALF_UP))
-    elec, service = fee_decimals(kwh_clean, order["elecPrice"], order["servicePrice"])
-    soc_val = min(Decimal("99"), (Decimal("35") + (dec(kwh_clean) - Decimal("0.8")) * Decimal("1.2")).quantize(CENT, rounding=ROUND_HALF_UP))
+    kwh = dec(kwh).quantize(CENT, rounding=ROUND_HALF_UP)
+    elec, service = fee_decimals(kwh, order["elecPrice"], order["servicePrice"])
+    actual = min(dec(order["prepayAmount"]), elec + service)
+    elec = min(elec, actual)
+    soc = 35 + max(0, kwh - Decimal("0.8")) * Decimal("1.2")
     order.update(
-        kwh=kwh_clean,
-        currentSoc=float(soc_val),
+        kwh=float(kwh),
+        currentSoc=float(min(99, soc.quantize(CENT, rounding=ROUND_HALF_UP))),
         elecFee=float(elec),
-        serviceFee=float(service),
-        currentAmount=float(elec + service),
+        serviceFee=float(actual - elec),
+        currentAmount=float(actual),
     )
 
 
+def live_meter(order, kwh, capacity):
+    meter(order, kwh)
+    order.update(telemetry(order["ratedPowerKw"], order["currentSoc"]))
+    target = order["targetSoc"] if order["autoStopOnTargetSoc"] else 100
+    remaining = max(0, target - order["currentSoc"]) * capacity / 100
+    # 预计时间按当前功率和模拟 85% 入电效率估算，独立于演示加速时钟。
+    order["estimatedRemainingMinutes"] = ceil(60 * remaining / (order["livePowerKw"] * 0.85))
+
+
 def settle(order, ended_at):
-    meter(order, max(1.5, order["kwh"]))
+    meter(order, order["kwh"])
+    if "ratedPowerKw" in order:
+        order.update(estimatedRemainingMinutes=0, **telemetry(order["ratedPowerKw"], None))
     prepaid = cents(order["prepayAmount"])
     actual = min(prepaid, cents(order["currentAmount"]))
     elec = min(actual, cents(order["elecFee"]))

@@ -1,12 +1,15 @@
 """每个 HTTP 服务实例独立的内存状态，调用方持锁执行一次完整请求。"""
 
+import re
 from math import isfinite
 from time import monotonic
 from uuid import uuid4
 
-from .ledger import cutoff_kwh, initial_ledger, meter, settle, stamp, subledger, withdrawal
-from .seed import ACCOUNTS, make_stations, tariff
-from .views import station_view
+from .ledger import (cutoff_kwh, dec, initial_ledger, live_meter, rmb_dec, settle,
+                     stamp, subledger, target_kwh, withdrawal)
+from .power import gun_view
+from .seed import ACCOUNTS, BALANCES, customer_settings, make_stations, tariff
+from .views import ops_job, ops_gun, station_view
 
 
 class ApiError(Exception):
@@ -25,7 +28,7 @@ def required(body, key):
 def money(body, key, maximum=2**46):
     value = body.get(key)
     if (type(value) not in (float, int) or not 0 < value <= maximum or
-            not isfinite(value) or round(value, 2) != value):
+            not isfinite(value) or rmb_dec(value) != dec(value)):
         raise ApiError(400, f"{key} 必须是合理的正数，最多保留两位小数")
     return value
 
@@ -61,6 +64,12 @@ class State:
         self.reset()
 
     def reset(self):
+        self.wallets = {uid: dict(balance=value, transactions=[]) for uid, value in BALANCES.items()}
+        self.settings = {u["id"]: customer_settings(u["plateNumber"])
+                         for _, u in ACCOUNTS.values() if u["role"] == "customer"}
+        for user in self.sessions.values():
+            if user["role"] == "customer":
+                user["plateNumber"] = self.settings[user["id"]]["plateNumber"]
         self.stations = make_stations()
         self.records, self.withdrawals = initial_ledger(self.stations)
         self.tickets = {}
@@ -80,6 +89,8 @@ class State:
         if not entry or entry[0] != body.get("password"):
             raise ApiError(401, "账号或密码错误")
         user = dict(entry[1], username=username)
+        if user["role"] == "customer":
+            user["plateNumber"] = self.settings[user["id"]]["plateNumber"]
         portal = body.get("portal")
         if portal not in ("customer", "enterprise"):
             raise ApiError(400, "登录门户无效")
@@ -93,6 +104,60 @@ class State:
         if sid not in self.stations:
             raise ApiError(404, "场站不存在")
         return self.stations[sid]
+
+    def scan(self, code):
+        if not code:
+            raise ApiError(400, "请输入枪口编号")
+        match = re.search(r"(?<![0-9])([0-9]{10}|st_[0-9]+_g[0-9]+)$", code)
+        if match:
+            for station in self.stations.values():
+                for gun in station["guns"]:
+                    if match[1] in (gun["gunId"], gun["gunCode"]):
+                        keys = ("district", "periodLabel", "elecPrice", "servicePrice",
+                                "totalPrice", "parkingRule")
+                        return dict(stationId=station["id"], stationName=station["name"],
+                                    gun=gun_view(gun), **{k: station[k] for k in keys})
+        raise ApiError(404, "未找到对应的充电枪")
+
+    def transact(self, uid, kind, amount, oid=None):
+        titles = {"topup": "钱包余额充值", "charge_freeze": "充电预付冻结", "charge_refund": "充电退差"}
+        wallet = self.wallets[uid]
+        debit = kind == "charge_freeze"
+        change = rmb_dec(amount)
+        wallet["balance"] = float(dec(wallet["balance"]) + (-change if debit else change))
+        wallet["transactions"].insert(0, dict(
+            txId=uuid4().hex, type=kind, title=titles[kind], amount=float(change),
+            direction="out" if debit else "in", balanceAfter=wallet["balance"],
+            relatedOrderId=oid, createdAt=stamp()))
+
+    def topup(self, uid, body):
+        self.transact(uid, "topup", money(body, "amount", 5000))
+        return {"wallet": self.wallets[uid]}
+
+    def update_settings(self, user, body):
+        uid = user["id"]
+        settings = self.settings[uid].copy()
+        for key in settings.keys() & body.keys():
+            settings[key] = required(body, key) if key in ("plateNumber", "vehicleModel") else body[key]
+        soc, capacity = settings["targetSoc"], settings["batteryCapacityKwh"]
+        if type(soc) is not int or not 50 <= soc <= 100:
+            raise ApiError(400, "目标电量须为 50 至 100 的整数")
+        if type(capacity) not in (int, float) or not 20 <= capacity <= 200:
+            raise ApiError(400, "电池容量须在 20 至 200 度之间")
+        if settings["defaultPayMode"] not in ("prepay", "wallet"):
+            raise ApiError(400, "扣费方式无效")
+        if any(type(settings[k]) is not bool for k in ("autoStopOnTargetSoc", "notifyOnQueue")):
+            raise ApiError(400, "开关值必须是布尔值")
+        if uid in self.tickets and settings["plateNumber"] != user["plateNumber"]:
+            raise ApiError(409, "排队期间不能修改车牌")
+        self.settings[uid] = settings
+        for session in self.sessions.values():
+            if session["id"] == uid:
+                session["plateNumber"] = settings["plateNumber"]
+        if uid in self.active:
+            self.active[uid][0].update(targetSoc=soc, autoStopOnTargetSoc=settings["autoStopOnTargetSoc"])
+            self.advance(uid)
+        return dict(settings=settings, user=user)
 
     def active_queue(self, uid):
         ticket = self.tickets.get(uid)
@@ -140,18 +205,34 @@ class State:
         gun = find(station["guns"], "gunId", required(body, "gunId"))
         if gun["status"] != "idle":
             raise ApiError(409, "该枪当前不可用")
-        prepaid = money(body, "prepayAmount")
+        mode = body.get("payMode", "prepay")
+        if mode not in ("wallet", "prepay"):
+            raise ApiError(400, "扣费方式无效")
+        balance = self.wallets[uid]["balance"]
+        if mode == "wallet" and "prepayAmount" not in body:
+            if balance < 5:
+                raise ApiError(400, "钱包余额不足，请先充值")
+            prepaid = min(balance, 50.0)
+        else:
+            prepaid = money(body, "prepayAmount")
+            if mode == "wallet" and prepaid > balance:
+                raise ApiError(400, "钱包余额不足")
+        settings = self.settings[uid]
         sid = station["id"]
         if self.tickets.get(uid, {}).get("stationId") == sid:
             self.cancel_ticket(uid, station)
         order = dict(orderId=uuid4().hex, stationId=sid, stationName=station["name"],
                      merchantId=station["merchantId"], merchantName=station["merchantName"],
                      gunId=gun["gunId"], gunLabel=gun["label"], plateNumber=user["plateNumber"],
+                     gunCode=gun["gunCode"], ratedPowerKw=gun["powerKw"], payMode=mode,
+                     targetSoc=settings["targetSoc"], autoStopOnTargetSoc=settings["autoStopOnTargetSoc"],
                      prepayAmount=prepaid, elecPrice=station["elecPrice"],
                      servicePrice=station["servicePrice"], totalPrice=station["totalPrice"],
                      status="charging", startedAt=stamp(), endedAt=None, actualAmount=None,
                      refundAmount=None, splitDetail=None)
-        meter(order, 0.8)
+        live_meter(order, min(0.8, cutoff_kwh(order)), settings["batteryCapacityKwh"])
+        if mode == "wallet":
+            self.transact(uid, "charge_freeze", prepaid, order["orderId"])
         gun.update(status="charging", currentSoc=order["currentSoc"])
         self.orders[order["orderId"]] = (uid, order)
         self.active[uid] = (order, gun, monotonic())
@@ -160,12 +241,19 @@ class State:
     def advance(self, uid, stop=False):
         order, gun, started = self.active[uid]
         # 从起点计量，并按预付金额物理断电上限封顶电量，避免延迟查询导致过充挤占服务费分账。
-        raw_kwh = round(0.8 + max(0.0, monotonic() - started) * 0.35, 2)
-        capped_kwh = min(raw_kwh, cutoff_kwh(order))
-        meter(order, capped_kwh)
+        raw_kwh = dec("0.8") + dec(max(0, monotonic() - started)) * dec("0.35")
+        limit = cutoff_kwh(order)
+        if order["autoStopOnTargetSoc"] and order["targetSoc"] <= 99:
+            limit = min(limit, target_kwh(order["targetSoc"]))
+        # 中途调低目标时，已经交付的电量不回退。
+        kwh = max(order["kwh"], min(raw_kwh, limit))
+        live_meter(order, kwh, self.settings[uid]["batteryCapacityKwh"])
         gun["currentSoc"] = order["currentSoc"]
-        if stop or order["currentAmount"] >= order["prepayAmount"]:
+        reached_target = order["autoStopOnTargetSoc"] and order["currentSoc"] >= order["targetSoc"]
+        if stop or order["currentAmount"] >= order["prepayAmount"] or reached_target:
             self.records.insert(0, settle(order, stamp()))
+            if order["payMode"] == "wallet" and order["refundAmount"] > 0:
+                self.transact(uid, "charge_refund", order["refundAmount"], order["orderId"])
             gun.update(status="idle", currentSoc=None)
             del self.active[uid]
 
@@ -189,6 +277,7 @@ class State:
             self.advance(uid)
         history = [o for owner, o in reversed(self.orders.values()) if owner == uid]
         return dict(activeQueue=self.active_queue(uid), orders=history,
+                    wallet=self.wallets[uid], settings=self.settings[uid],
                     activeOrder=self.active[uid][0] if uid in self.active else None)
 
     def change_price(self, user, sid, body):
@@ -249,7 +338,9 @@ class State:
             self.restore(gun, job, user, reason.strip() or "已恢复空闲")
         else:
             raise ApiError(400, "枪口状态无效")
-        return dict(gun=gun, workOrder=job)
+        if user["role"] == "ops":
+            return dict(gun=ops_gun(gun), workOrder=ops_job(job) if job else None)
+        return dict(gun=gun_view(gun), workOrder=job)
 
     def act_on_job(self, user, wid, body):
         require_role(user, "ops", "hq_admin")
@@ -265,7 +356,7 @@ class State:
         else:
             station = self.station(job["stationId"])
             self.restore(find(station["guns"], "gunId", job["gunId"]), job, user, note)
-        return {"workOrder": job}
+        return {"workOrder": ops_job(job) if user["role"] == "ops" else job}
 
     def withdraw(self, user, body):
         require_role(user, "merchant")

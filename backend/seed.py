@@ -24,6 +24,14 @@ ACCOUNTS = {
                                   stations=["*"])),
 }
 
+BALANCES = {"u_cust_1": 128.50, "u_cust_2": 86.00}
+
+
+def customer_settings(plate):
+    return dict(plateNumber=plate, vehicleModel="广汽埃安 AION V Plus", batteryCapacityKwh=70,
+                targetSoc=95, autoStopOnTargetSoc=True, notifyOnQueue=True, defaultPayMode="wallet")
+
+
 # 枪口按编号排列，I 空闲、C 在充、F 故障。队列按到站顺序排列。
 STATIONS = [
     ("st_01", "m_tianhe", "天河体育中心超充站", "天河区", "天河路299号地下P2区",

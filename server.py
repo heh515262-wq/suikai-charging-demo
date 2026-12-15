@@ -17,6 +17,8 @@ LOCK = threading.RLock()
 PUBLIC = Path(__file__).resolve().parent / "public"
 MIME = {".html": "text/html", ".css": "text/css", ".js": "application/javascript",
         ".svg": "image/svg+xml", ".json": "application/json"}
+IMAGES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+          ".webp": "image/webp", ".ico": "image/x-icon"}
 ERRORS = {400: "BAD_REQUEST", 401: "UNAUTHORIZED", 403: "FORBIDDEN",
           404: "NOT_FOUND", 409: "CONFLICT"}
 
@@ -24,6 +26,8 @@ ERRORS = {400: "BAD_REQUEST", 401: "UNAUTHORIZED", 403: "FORBIDDEN",
 def route(state, method, path, query, authorization, body):
     if not re.fullmatch(r"/api/orders/[^/]+/stop", path):
         state.advance_all()
+    if method == "GET" and path == "/api/scan":
+        return state.scan(query.get("code", [""])[0].strip())
     if method == "GET" and path == "/api/stations":
         mode = query.get("filter", ["all"])[0]
         if mode not in ("all", "no_queue", "low_price", "free_parking"):
@@ -66,6 +70,10 @@ def route(state, method, path, query, authorization, body):
             return state.queue(user, body)
         if path == "/api/orders/start":
             return state.start(user, body)
+        if path == "/api/customer/wallet/topup":
+            return state.topup(user["id"], body)
+        if path == "/api/customer/settings":
+            return state.update_settings(user, body)
         if path == "/api/customer/report-fault":
             return state.report_fault(body)
         match = re.fullmatch(r"/api/orders/([^/]+)/stop", path)
@@ -116,6 +124,8 @@ class Handler(BaseHTTPRequestHandler):
         suffix = target.suffix.lower()
         if suffix in MIME:
             mime = MIME[suffix] + "; charset=utf-8"
+        elif suffix in IMAGES:
+            mime = IMAGES[suffix]
         else:
             mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
         self.send_bytes(200, data, mime)
@@ -157,8 +167,12 @@ class Handler(BaseHTTPRequestHandler):
     do_GET = do_HEAD = do_POST = handle_request
 
 
+class ExclusiveHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = False
+
+
 def create_server(host: str = "127.0.0.1", port: int = 0):
-    server = ThreadingHTTPServer((host, port), Handler)
+    server = ExclusiveHTTPServer((host, port), Handler)
     with LOCK:
         server.state = State()
     return server
