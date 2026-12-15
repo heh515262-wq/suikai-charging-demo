@@ -8,6 +8,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.request import urlopen
 
 from backend.state import ApiError, State, require_role
 from backend.views import dashboard, public_stations
@@ -186,8 +187,20 @@ if __name__ == "__main__":
     try:
         httpd = create_server(args.host, args.port)
     except OSError:
-        print(f"演示服务已在运行中，请直接在浏览器访问 http://{args.host}:{args.port}", flush=True)
-        raise SystemExit(0)
+        probe_host = "127.0.0.1" if args.host in ("0.0.0.0", "") else args.host
+        try:
+            with urlopen(f"http://{probe_host}:{args.port}/api/scan?code=4401060101", timeout=1.5) as resp:
+                ok_v2 = resp.status == 200 and b'"ok": true' in resp.read()
+        except Exception:
+            ok_v2 = False
+        if ok_v2:
+            print(f"新版 V2 演示服务已在运行中，请直接在浏览器访问 http://{probe_host}:{args.port}", flush=True)
+            raise SystemExit(0)
+        print(
+            f"端口 {args.port} 已被旧版演示窗口或其他程序占用！请先关闭旧的黑色命令行窗口后再重新双击启动。",
+            flush=True,
+        )
+        raise SystemExit(1)
     with httpd:
         stop_evt = threading.Event()
 

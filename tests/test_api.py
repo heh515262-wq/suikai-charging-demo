@@ -627,7 +627,7 @@ class ApiTest(unittest.TestCase):
                 self.assertGreater(order["estimatedRemainingMinutes"], 0)
 
     def test_ops_free_text_redaction(self):
-        for text in ("余额 ¥345.67 元 fee", "冻结了 50.00，桩没反应"):
+        for text in ("余额 ¥345.67 元 fee", "冻结了 50.00，桩没反应", "付了五十块，充电枪没反应"):
             self.post(SETTINGS, C1, dict(plateNumber=text))
             self.queue()
             job = self.post(FAULT, C2, dict(stationId="st_01", gunId="st_01_g01", reason=text))["workOrder"]
@@ -635,17 +635,22 @@ class ApiTest(unittest.TestCase):
             self.assertNotIn("345.67", ops_dump)
             self.assertNotIn("50.00", ops_dump)
             self.assertNotIn("冻结", ops_dump)
+            self.assertNotIn("五十块", ops_dump)
             self.post(JOB.format(job["woId"]), HQ, dict(action="resolve", note=text))
             self.assertNotIn("50.00", json.dumps(self.get(DASH, OPS), ensure_ascii=False))
             self.queue(action="cancel")
 
     def test_duplicate_plate_cannot_corrupt_queue(self):
-        # 花城汇预置首车为 粤A·D61920，禁止改为已在队列中的车牌或重复入队破坏前车排位
-        self.post(SETTINGS, C1, dict(plateNumber="粤A·D61920"), 409)
+        # 花城汇预置首车为 粤A·D61920，含省略分隔点的 粤AD61920 均禁止重复入队破坏前车排位
+        for dup in ("粤A·D61920", "粤AD61920", "粤a-d61920"):
+            self.post(SETTINGS, C1, dict(plateNumber=dup), 409)
         self.queue(C1, sid="st_02")
-        self.post(SETTINGS, C2, dict(plateNumber=self.get(STATE, C1)["settings"]["plateNumber"]), 409)
+        self.post(SETTINGS, C2, dict(plateNumber="粤AD88621"), 409)
         self.queue(C1, sid="st_02", action="cancel")
         self.assertEqual(self.station("st_02")["queueVehicles"][0], "粤A·D61920")
+        # 校验扫码确认期间商家调价触发 409 重新确认保护
+        self.post(START, C1, dict(stationId="st_01", gunId="st_01_g01", payMode="wallet",
+                                  expectedTotalPrice=0.99), 409)
 
     @patch("backend.state.monotonic", return_value=0)
     def test_wallet_reconciliation(self, clock):

@@ -9,7 +9,8 @@ from .seed import MERCHANTS
 
 FINANCE = re.compile(
     r"price|amount|fee|revenue|balance|ledger|settle|withdraw|wallet|prepay|refund|freeze|topup|bill|[¥￥$元]|"
-    r"分账|金额|余额|价格|电价|收费|费用|电费|服务费|账本|营收|提现|清分|退款|充值|支付|冻结|预付|扣款|扣费|多扣|退差|退回|钱包|账单|实扣|实收|单价|块钱|"
+    r"分账|金额|余额|价格|电价|收费|费用|电费|服务费|账本|营收|提现|清分|退款|充值|支付|冻结|预付|扣款|扣费|多扣|退差|退回|钱包|账单|实扣|实收|单价|块钱|付了|花了|"
+    r"[零一二三四五六七八九十百千万两\d]+\s*[块毛角分元钱]|"
     r"\d+\.\d{1,2}",
     re.I,
 )

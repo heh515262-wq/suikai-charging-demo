@@ -50,6 +50,10 @@ def check_owner(user, station):
         raise ApiError(403, "无权操作其他商家的场站")
 
 
+def norm_plate(plate):
+    return re.sub(r"[\s·•.\-]", "", str(plate or "")).upper()
+
+
 def suggestion(reason):
     if "急停" in reason:
         return "隔离故障车位，核实急停触发原因并查看告警记录。由持证人员确认隐患消除后按规程复位，试充并记录结果。"
@@ -151,7 +155,8 @@ class State:
         if uid in self.tickets and settings["plateNumber"] != user["plateNumber"]:
             raise ApiError(409, "排队期间不能修改车牌")
         if settings["plateNumber"] != user["plateNumber"] and any(
-            settings["plateNumber"] in s["queueVehicles"] for s in self.stations.values()
+            norm_plate(settings["plateNumber"]) == norm_plate(p)
+            for s in self.stations.values() for p in s["queueVehicles"]
         ):
             raise ApiError(409, "该车牌已在排队队列中")
         self.settings[uid] = settings
@@ -190,7 +195,8 @@ class State:
             raise ApiError(400, "排队操作无效")
         if uid in self.active or uid in self.tickets:
             raise ApiError(409, "您已在排队或充电中")
-        if any(user["plateNumber"] in s["queueVehicles"] for s in self.stations.values()):
+        if any(norm_plate(user["plateNumber"]) == norm_plate(p)
+               for s in self.stations.values() for p in s["queueVehicles"]):
             raise ApiError(409, "该车牌已在排队队列中")
         if station_view(station)["freeTotalGuns"]:
             raise ApiError(400, "该站有空闲枪，无需排队")
@@ -211,6 +217,10 @@ class State:
         gun = find(station["guns"], "gunId", required(body, "gunId"))
         if gun["status"] != "idle":
             raise ApiError(409, "该枪当前不可用")
+        if "expectedTotalPrice" in body:
+            expected_price = money(body, "expectedTotalPrice", 20)
+            if expected_price != station["totalPrice"]:
+                raise ApiError(409, "场站电价已变更，请重新确认最新价格后再启动")
         mode = body.get("payMode", "prepay")
         if mode not in ("wallet", "prepay"):
             raise ApiError(400, "扣费方式无效")

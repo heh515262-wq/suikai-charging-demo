@@ -429,7 +429,7 @@ function confirmGun(s) {
     ${g.status !== "idle" ? `<b>${g.status === "fault" ? escapeHtml(g.faultReason) : kw(g.livePowerKw) + " · SOC " + g.currentSoc + "%"}</b>
       ${button("scan","重新扫码","","primary")}` : wallet ? `
       <form data-form="start" class="stack">
-        <input type="hidden" name="stationId" value="${s.stationId}"><input type="hidden" name="gunId" value="${g.gunId}">
+        <input type="hidden" name="stationId" value="${s.stationId}"><input type="hidden" name="gunId" value="${g.gunId}"><input type="hidden" name="expectedTotalPrice" value="${s.totalPrice}">
         <label class="choice"><input type="radio" name="payMode" value="wallet" ${mode === "wallet" ? "checked" : ""}>钱包余额支付 <b>${money(wallet.balance)}</b></label>
         <label class="choice"><input type="radio" name="payMode" value="prepay" ${mode === "prepay" ? "checked" : ""}>单次预付 <b>¥50</b></label>
         <button class="primary">启动充电</button>
@@ -725,6 +725,7 @@ function handleForm(p, form) {
     case "login": return login(p, fields.username.trim(), fields.password);
     case "code": return identify(fields.code);
     case "start":
+      fields.expectedTotalPrice = Number(fields.expectedTotalPrice);
       if (fields.payMode === "prepay") fields.prepayAmount = 50;
       return submit(car,"/api/orders/start", fields, () => customerTab("active"));
     case "settings":
