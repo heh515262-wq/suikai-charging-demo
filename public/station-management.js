@@ -11,7 +11,7 @@ function editPrice(id) {
   if (!s) return;
   const field = (label,name,value) => `<label>${label}（元/度）
     <input type="number" name="${name}" min=".01" max="10" step=".01" value="${value.toFixed(2)}" required></label>`;
-  sheet(ent,"price","场站调价", `<form class="stack" data-form="price" data-id="${id}" data-period="${s.periodLabel}">
+  sheet(ent,"price","场站调价", `<form class="stack" data-form="price" data-id="${id}" data-period="${s.periodLabel}" data-version="${s.priceVersion || ""}">
     <div class="edit-heading"><h3>${s.name}</h3>${icon("clock")} 当前${s.periodLabel} · ${s.currentTimeRange}</div>
     ${field("当前时段电费","elecPrice",s.elecPrice)}
     ${field("快充服务费","fastServicePrice",s.fastPricing.servicePrice)}
@@ -29,14 +29,16 @@ function editPrice(id) {
   form.oninput();
 }
 function savePrice(form, fields) {
-  const {id,period} = form.dataset;
+  const {id,period,version} = form.dataset;
   const s = managedStation(id);
   if (!s) return;
   if (period !== s.periodLabel) {
     editPrice(id);
     return toast(ent,"计价时段已切换，请核对新时段价格");
   }
-  const body = {elecPrice:Number(fields.elecPrice),fastServicePrice:Number(fields.fastServicePrice)};
+  const body = {elecPrice:Number(fields.elecPrice),fastServicePrice:Number(fields.fastServicePrice),
+    expectedPeriod:period};
+  if (version) body.priceVersion = version;
   if (s.slowPricing) body.slowServicePrice = Number(fields.slowServicePrice);
   return submit(ent,`${enterprise}/stations/${id}/price`,body);
 }

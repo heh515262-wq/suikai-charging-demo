@@ -526,8 +526,16 @@ class State:
                     raise ApiError(400, "本站无慢充枪")
                 changes[kind] = money(body, field, 10)
         current = current_period()
+        if "expectedPeriod" in body:
+            expected_period = required(body, "expectedPeriod")
+            if expected_period != current[0]:
+                raise ApiError(409, "当前计价时段已切换，请重新打开调价窗口确认后再保存")
+        if "priceVersion" in body:
+            if required(body, "priceVersion") != rates["version"]:
+                raise ApiError(409, "价格已被其他管理员更新，请刷新后重新调整")
         rates["electricity"][current[0]] = elec
         rates.update(changes)
+        rates["version"] = uuid4().hex
         return station_view(station, current=current)
 
     def open_job(self, gun):

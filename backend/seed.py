@@ -2,6 +2,7 @@
 
 from datetime import datetime
 from decimal import Decimal
+from uuid import uuid4
 
 from .guide import GUANGZHOU
 
@@ -159,6 +160,7 @@ def make_stations():
             address=f"广州市{district}{address}", distanceKm=distance, lat=lat, lng=lng,
             freeParking=parking, parkingRule=rule, guns=guns, queueVehicles=list(plates),
             rates=dict(electricity={**BASE_RATES, period.removesuffix("特惠"): elec},
-                       fast=service, slow=SLOW_FEES[sid] if slow else None, seedElecPrice=elec),
+                       fast=service, slow=SLOW_FEES[sid] if slow else None, seedElecPrice=elec,
+                       version=uuid4().hex),
         )
     return stations

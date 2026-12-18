@@ -1343,3 +1343,27 @@ class ApiTest(unittest.TestCase):
             ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
             ".webp": "image/webp", ".ico": "image/x-icon",
         })
+
+    def test_cross_period_and_concurrent_price_edit_conflicts(self):
+        # 1) 跨时段提交调价（低谷打开、平段提交）应被服务端拦截，不误改平段电费
+        st_before = self.get(DASH, HQ)["stations"][0]
+        self.post(PRICE.format("st_01"), HQ, dict(
+            elecPrice=0.48, fastServicePrice=0.38, slowServicePrice=0.18,
+            expectedPeriod="低谷", priceVersion=st_before["priceVersion"],
+        ), 409)
+        self.assertEqual(self.station("st_01")["elecPrice"], st_before["elecPrice"])
+
+        # 2) 总控与商家并发调价：总控先改快充服务费后，商家持旧 priceVersion 提交不得覆盖总控改动
+        v0 = st_before["priceVersion"]
+        updated = self.post(PRICE.format("st_01"), HQ, dict(
+            elecPrice=0.72, fastServicePrice=0.45, slowServicePrice=0.18,
+            expectedPeriod=st_before["periodLabel"], priceVersion=v0,
+        ))
+        self.assertNotEqual(updated["priceVersion"], v0)
+        self.post(PRICE.format("st_01"), NORTH, dict(
+            elecPrice=0.72, fastServicePrice=0.38, slowServicePrice=0.20,
+            expectedPeriod=st_before["periodLabel"], priceVersion=v0,
+        ), 409)
+        latest = self.station("st_01")
+        self.assertEqual(latest["fastPricing"]["servicePrice"], 0.45)
+        self.assertEqual(latest["slowPricing"]["servicePrice"], 0.18)

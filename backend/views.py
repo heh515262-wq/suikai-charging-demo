@@ -73,6 +73,7 @@ def station_view(station, hardware_only=False, current=None):
         result = {k: v for k, v in station.items() if k != "rates"}
         result.update({k: fast_price[k] for k in TARIFF_FIELDS})
         result.update(fastPricing=fast_price, slowPricing=slow_price,
+                      priceVersion=station["rates"]["version"],
                       minTotalPrice=min(p["totalPrice"] for p in (fast_price, slow_price) if p),
                       nextLowPeriodTip=f"00:00-08:00 低谷电价 ¥{fast_price['priceSchedule'][0]['totalPrice']:.2f}/度")
         for gun in guns:
