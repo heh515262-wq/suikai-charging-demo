@@ -141,10 +141,10 @@ def withdrawal(wid, mid, amount, created_at):
 
 
 def initial_ledger(stations):
-    # 每站五笔历史订单，直接用实时订单的封顶、退款和分账规则生成。
+    # 保留每站五笔的原金额和顺序，覆盖当日、近日及往月。
     now = datetime.now()
     records = []
-    for n in range(5):
+    for n, days in enumerate((0, 1, 6, 31, 62)):
         for i, station in enumerate(stations.values(), 1):
             kwh = round(47.5 + (n * 13 + i * 7) % 17 + i * 0.1, 2)
             order = dict(
@@ -154,12 +154,14 @@ def initial_ledger(stations):
                 merchantId=station["merchantId"],
                 merchantName=station["merchantName"],
                 plateNumber=f"粤A·D{62170 + n * 10 + i}",
-                elecPrice=station["elecPrice"],
-                servicePrice=station["servicePrice"],
+                elecPrice=station["rates"]["seedElecPrice"],
+                servicePrice=station["rates"]["fast"],
                 prepayAmount=100.0,
                 kwh=kwh,
             )
-            records.append(settle(order, stamp(now - timedelta(hours=2 + n * 4, minutes=i * 9))))
+            day = now - timedelta(days=days)
+            at = min(now, day.replace(hour=7 + i, minute=i * 3))
+            records.append(settle(order, stamp(at)))
     pending = withdrawal("wd_seed_01", "m_tianhe", 50.0, stamp(now - timedelta(hours=1)))
     return records, [pending]
 

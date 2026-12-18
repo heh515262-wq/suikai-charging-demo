@@ -3,8 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>穗充网联 · 广州公共充电与统一清分平台 Demo V3</title>
+  <title>穗开充电 · 广州公共充电与统一清分平台 Demo V3</title>
   <link rel="stylesheet" href="/styles.css">
+  <script defer src="/charging-report.js"></script>
+  <script defer src="/station-management.js"></script>
   <script defer src="/app.js"></script>
 </head>
 <body>
@@ -72,7 +74,7 @@
     </div>
   </template>
   <header class="top">
-    <div class="brand row"><span class="logo" data-icon="bolt"></span>穗充网联 <small>广州公共充电与统一清分平台</small></div>
+    <div class="brand row"><span class="logo" data-icon="bolt"></span>穗开充电 <small>广州公共充电与统一清分平台</small></div>
     <nav id="views" class="segment" aria-label="视图切换">
       <button data-view="split" class="on"><span data-icon="grid"></span>双端同屏</button>
       <button data-view="customer"><span data-icon="user"></span>车主端</button>
@@ -92,13 +94,13 @@
           <label class="search row"><span data-icon="search"></span>
             <input id="keyword" type="search" aria-label="搜索场站" placeholder="搜索场站、区域或地址">
           </label>
-          <div class="map">
-            <div id="car-map"></div>
-            <div id="summary" class="between"></div>
-          </div>
-          <nav id="filters" class="between" aria-label="场站筛选">
-            <button class="on" data-filter="all"><span data-icon="grid"></span>全部</button><button data-filter="no_queue"><span data-icon="bolt"></span>免排队</button>
-            <button data-filter="low_price"><span data-icon="wallet"></span>低价优先</button><button data-filter="free_parking"><span data-icon="parking"></span>免费停车</button>
+          <div id="car-map" class="map"></div>
+          <nav id="filters" class="between" aria-label="场站筛选与排序">
+            <button class="on" data-filter="all" aria-pressed="true"><span data-icon="grid"></span>全部</button>
+            <button data-filter="nearest" aria-pressed="false"><span data-icon="focus"></span>距离最近</button>
+            <button data-filter="no_queue" aria-pressed="false"><span data-icon="bolt"></span>免排队</button>
+            <button data-filter="low_price" aria-pressed="false"><span data-icon="wallet"></span>低价优先</button>
+            <button data-filter="free_parking" aria-pressed="false"><span data-icon="parking"></span>免费停车</button>
           </nav>
           <div id="stations" class="stack"></div>
         </div>
@@ -118,7 +120,7 @@
       <div id="gate" class="scroll">
         <div class="welcome">
           <div class="scene">
-            <div><span class="tag">穗充网联 · 企业端</span><h1>企业工作台</h1></div>
+            <div><span class="tag">穗开充电 · 企业端</span><h1>企业工作台</h1></div>
             <svg viewBox="0 0 440 166" aria-hidden="true" fill="none" stroke="currentColor">
               <g opacity=".24"><path d="M0 157H440M6 146H440M23 129H440M40 102H440M94 65H440M202 18H440M150 0L14 166M236 0L170 166M312 0V166M356 0L431 166"/></g>
               <path d="M50 147H83V109H99V76H122V147H140V92H164V147H196V62L210 39L220 62V147H232V103H265V147H312V98H329V147H352V70H375V147H399V94H440V166H50" fill="#ffffff80" stroke-width="1.5"/>

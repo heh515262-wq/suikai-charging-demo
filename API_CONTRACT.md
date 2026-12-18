@@ -1,4 +1,4 @@
-# 广州千桩级公共充电与清分平台 Demo (V3) — 前后端固定接口契约
+# 穗开充电 V3 充电与清分平台 Demo 接口契约
 
 所有接口与字段已锁定，前后端严格按本契约对齐，禁止擅自增删或改名核心字段。
 
@@ -17,7 +17,7 @@
    - `13800138821` / `123456` -> `role: "customer"`, `id: "u_cust_1"`, `displayName: "陈先生"`, `plateNumber: "粤A·D88621"`, 初始钱包余额 `128.50`
    - `13900139902` / `123456` -> `role: "customer"`, `id: "u_cust_2"`, `displayName: "林女士"`, `plateNumber: "粤A·F30928"`, 初始钱包余额 `86.00`
 2. **企业管理门户 (`portal: "enterprise"`)**：
-   - `hq_admin` / `admin123` -> `role: "hq_admin"`, `id: "u_hq_1"`, `displayName: "林总控"`, `orgName: "穗充网联平台总控中心"`, `stationIds: ["*"]`
+   - `hq_admin` / `admin123` -> `role: "hq_admin"`, `id: "u_hq_1"`, `displayName: "林总控"`, `orgName: "穗开充电平台总控中心"`, `stationIds: ["*"]`
    - `gz_merchant` / `merch123` -> `role: "merchant"`, `id: "u_mch_1"`, `displayName: "周站主"`, `orgName: "广州天河智充运营有限公司"`, `merchantId: "m_tianhe"`, `stationIds: ["st_01", "st_02", "st_03", "st_08", "st_11"]`
    - `panyu_merchant` / `merch123` -> `role: "merchant"`, `id: "u_mch_2"`, `displayName: "梁站主"`, `orgName: "广州江南番禺新能源合作商"`, `merchantId: "m_south"`, `stationIds: ["st_04", "st_05", "st_06", "st_07", "st_09", "st_10", "st_12"]`
    - `site_ops` / `ops123` -> `role: "ops"`, `id: "u_ops_1"`, `displayName: "张工（驻站运维）"`, `orgName: "广州城区巡检运维班组"`, `stationIds: ["*"]`
@@ -48,18 +48,24 @@
   - `st_10` 白云国际机场南航快充枢纽（白云区 `440111`，`23.2385, 113.2980`，`18.6km`）：快6(`CCCCCC`)，排2(`粤A·D90315`, `粤A·F44821`)，平段 `0.72+0.34=1.06`，免停
   - `st_12` 番禺广州南站西广场超充站（番禺区 `440113`，`22.9892, 113.2695`，`17.4km`）：快6(`IIICCC`) 慢2(`II`)，排0，高峰 `0.92+0.38=1.30`，收费停
 
-### 3.2 实时功率遥测与场站健康度字段（四端通用，属硬件非财务字段）
+### 3.2 实时功率遥测与场站健康度字段（车主、总控及商家）
 - 枪级：`livePowerKw`、`voltageV`、`currentA`、`currentSoc`（规则同 V2；`100%` 目标停充到达瞬间可达 `100`）。
 - 站级：`totalLivePowerKw`、`ratedCapacityKw`、`loadPercent`，新增 **`healthStatus`**（供企业端地图总览按严重程度着色与排序）：
   - `"fault"`：`faultGuns > 0`（严重度最高，红色告警）
   - `"overload"`：`faultGuns == 0` 且 `loadPercent >= 80.0`（紫色高负载）
   - `"queuing"`：`faultGuns == 0` 且 `loadPercent < 80.0` 且（`queueCount > 0` 或 `freeTotalGuns == 0`）（橙色排队）
   - `"normal"`：其余情况（绿色正常）
-- `GET /api/stations` 与 `GET /api/scan?code=...`：保持 V2 字段并同步包含 `healthStatus`。
+- `GET /api/stations` 与 `GET /api/scan?code=...` 保留双端演示的游客及车主访问，携带已登录的企业账号令牌访问返回 403。三类企业角色使用各自的看板。公开找桩接口仍支持匿名访问，不能用作生产环境的机密数据边界。
+
+- `GET /api/stations` 各站新增 `guide`，含 `scene`（garage、solar、hub）、`entrance`、`facilities`、`hours`、`isOpen`、`rating` 和 `reviewCount`。广州时间按开始时刻可营业、结束时刻休息计算。`no_queue` 只列营业且有空闲枪的站点。休息期间扫码结果附 `isOpen: false` 和 `hours`，取号或启动返回 409，取消排队与原有订单结算不受影响。
+- `GET /api/stations/{stationId}/reviews` 面向游客与车主，企业令牌返回 403。`reviews` 数组按最新发布在前排列，公开星级、内容、示例标志及新评价的发布时间，不附账号、车牌或订单编号。平均分 `rating` 包含标为 `sample: true` 的初始评价。
 
 ## 4. 客户专属接口：排队、充多少算多少、钱包与完整设置中心 (`/api/customer/*`, `/api/orders/*`, `/api/queue`)
 
-- `GET /api/customer/state` 返回 `{ activeQueue, activeOrder, orders, wallet, settings }`，其中 `settings` 完整结构为：
+- `POST /api/customer/profile` 保存本人资料。`displayName` 为去除首尾空格后的 1 至 16 个可显示字符，`avatar` 可取 user、bolt、battery、plug，`email` 可留空，最多 120 个字符。响应含 `profile` 和 `user`。昵称同步至该用户的其他会话。手机号、角色和开票信息不受影响。
+- `POST /api/orders/{orderId}/review` 提交整数 `rating`（1 至 5）和可选 `comment`（最多 200 字）。只允许本人已结算的订单，每单一次，站点取自订单。其他用户返回 403，未结算或已评价返回 409。成功后 `review` 同时出现在响应及本人订单中。
+- 车主报告只取本人 `status=completed` 的订单，按 `endedAt` 分月、分年，以分及百分之一度汇总 `actualAmount`、`elecFee`、`serviceFee` 和 `kwh`。不把充值、冻结、退差或企业预置流水计入实付。
+- `GET /api/customer/state` 返回 `{ activeQueue, activeOrder, orders, wallet, settings, profile, today }`。`today` 为服务端账单日期，`profile` 包含昵称、头像及联系邮箱。`settings` 完整结构为
   ```json
   {
     "plateNumber": "粤A·D88621",
@@ -90,5 +96,54 @@
 
 - `GET /api/enterprise/dashboard`：
   - 保持 V2 三角色严格权限隔离（`hq_admin` 全网 12 站、`gz_merchant` 5 站、`panyu_merchant` 7 站、`site_ops` 全网 12 站硬件与工单且零财务泄露）。
-  - 企业端每座场站额外附带 `openWorkOrderCount`（该站未办结维修工单数，属运维非财务字段），`metrics` 附带 `faultStationCount`（`faultGuns > 0` 的场站数）与 `overloadStationCount`（`healthStatus == "overload"` 的场站数），供企业端地图总览与异常场站榜直接驱动。
+  - 每站提供未办结工单数 `openWorkOrderCount`，汇总提供故障站数 `faultStationCount`。总控和商家另有高负载站数 `overloadStationCount`、功率指标及清分账本。
+  - 驻站运维的看板与操作响应不提供 `loadPercent`、`totalLivePowerKw`、`ratedCapacityKw`、`overloadStationCount`、`livePowerKw`、`voltageV`、`currentA` 或停枪会话标识。保留枪的额定规格、状态、SOC、故障与工单。地图按故障、排队、正常排序，排队包含无空闲枪的站。运维 `clearingLedger` 保持 null。
 - 其余调价、锁枪/解锁、工单接单/办结、提现申请、总控审批、`POST /api/demo/reset`（仅限 `hq_admin`，同时重置密码、设备会话外的业务数据、钱包与设置回初始种子）保持不变。
+
+#### 场站资料与评价管理
+
+以下接口只允许总控和所属商家。服务端按会话角色、场站所属商家和评价归属校验。未登录返回 401，越权返回 403，站点或本站评价不存在返回 404。企业看板中的 `management` 仅包含营业时间、开放状态、评价数、待回复数和评价版本，不含评价正文。驻站运维无此字段。
+
+- `GET /api/enterprise/stations/{stationId}/guide` 返回 `guide`。`POST` 同路径携带最新 `version` 和需要修改的字段，校验通过后整批发布。过期版本返回 409，校验失败返回 400，均保留此前资料。
+- `mode` 支持 `allDay`、`daily` 和 `paused`。定时营业的 `opensAt` 和 `closesAt` 采用广州时间 `HH:mm`，结束时间早于开始表示次日结束，两者不能相同。暂停或休息期间仍允许取消排队和停止既有订单。
+- `entrance` 为 1 至 160 字，`facilities` 为最多 16 个字符串的数组，每项 1 至 16 字。`photos` 的键为 `entrance`、`bays`、`equipment`。写入时缺省保留，`null` 恢复示意图。浏览器将每张照片压缩为长边最多 1280 像素、最大 224 KiB 的 JPEG 数据 URL，整体请求上限为 1 MiB。
+- 读取 `photos` 时只返回已上传槽位的公开图片路径。`GET /api/station-photos/{id}.jpg` 直接返回 JPEG 二进制，支持 HEAD。替换、移除或重置后原路径失效。车主查询 `guide` 可通过 `version` 和 `reviewVersion` 识别变更。
+- `GET /api/enterprise/stations/{stationId}/reviews` 返回 `reviews`、`rating` 和 `version`，评价含站内匹配用的 `reviewId`，不含订单和车主标识。`POST /api/enterprise/stations/{stationId}/reviews/{reviewId}/reply` 写入 `text`（1 至 300 字），修改需同时提交本方原文 `previous`，不匹配返回 409。
+- 已回复的评价附 `replies`，每条含 `role`、`text` 和 `updatedAt`。总控与商家各自维护一条，身份以会话为准。双方均未回复时计入待回复。公开评价和车主订单同步显示回复。演示服务重启或总控重置会清空发布内容。
+
+### 5.1 电量与电费
+
+- `GET /api/enterprise/energy` 仅允许总控和商家。可传 `stationId` 限定单站。省略时汇总账号授权范围。越权返回 403，场站不存在返回 404。
+- `period=history` 默认显示全部历史，按月份分组。`period=month&date=2026-12` 按日分组。`period=day&date=2026-12-16` 按小时分组。月、日未传日期时采用服务器当月、当日。非法周期或日期返回 400。
+- 返回 `period`、`date`、`stationId`、`totals`、`breakdown`、`stations`。汇总项包含 `orderCount`、`kwh`（度）、`elecFee`（元）。时间分组的 `key` 精确到月、日或小时。站点分组含 `stationId`、`stationName`。没有订单时，总数为零，时间明细为空。
+- 以 `settledAt` 为准，只累计已结算的 `kwh` 与 `gridElecAmount`。电费按原单归集，不计服务费，未接入独立购电账单。每站五笔模拟流水分布于当天及此前 1、6、31、62 天，重启或重置后重新生成。
+
+### 5.2 企业停枪
+
+- 总控和商家的看板在充枪包含 `chargeSessionId` 和 `hasOrder`。提交 `POST /api/enterprise/guns/{gunId}/stop`，正文为 `{"expectedSessionId":"确认时的 chargeSessionId"}`。服务端校验角色、场站归属、在充状态与会话，车主、运维或其他商家返回 403，会话已更新或已停枪返回 409，缺少会话标识返回 400。
+- 车主订单复用计量、封顶、退差、三方清分及释放枪口流程，订单附加 `stoppedByRole`。操作结果返回 `gunId`、`status`、`orderId`、`kwh`、`actualAmount` 和 `refundAmount`。无订单的预置模拟车辆只释放枪口，返回 `gunId`、`status`、`orderId: null`。停枪后为空闲，故障锁枪仍需单独操作。
+
+### 5.3 企业设置
+
+企业账号在设置中查看账号与管理范围、切换账号、修改密码、管理登录设备、重置地图和筛选、退出登录。复用第 2 节账号接口，切换成功清空旧账号看板与报表筛选并注销旧会话。切换失败保留当前会话，车主端不受影响。
+
+## 6. 快充与慢充分开计价及广州实时分时电价约定
+
+### 6.1 广州实时分时时段判定（东八区 `UTC+8`）
+- 按广州当地时间自动匹配当前生效时段（封装可注入时间的判定函数便于单元测试）：
+  - `00:00–08:00`：`periodLabel = "低谷"`，`currentTimeRange = "00:00-08:00"`
+  - `7–9 月` 的 `11:00–12:00` 或 `15:00–17:00`：`periodLabel = "尖峰"`，对应子窗口 `"11:00-12:00"` / `"15:00-17:00"`
+  - `10:00–12:00` / `14:00–19:00`：`periodLabel = "高峰"`，对应子窗口 `"10:00-12:00"` / `"14:00-19:00"`
+  - `08:00–10:00` / `12:00–14:00` / `19:00–24:00`：`periodLabel = "平段"`，对应子窗口 `"08:00-10:00"` / `"12:00-14:00"` / `"19:00-24:00"`
+- 基础电费共用站内分时电费表（`低谷 / 平段 / 高峰 / 尖峰`），**快充服务费（`fastServicePrice`，如 `0.28–0.45`）与慢充服务费（`slowServicePrice`，有慢充枪站点为 `0.15–0.22`，无慢充枪站点为 `null`）分开定价**。
+
+### 6.2 场站、扫码、建单与调价字段扩展（运维端严格不返回）
+- `GET /api/stations` 及非运维 `GET /api/enterprise/dashboard` 中每座场站包含：
+  - `periodLabel`、`currentTimeRange`、`elecPrice`（当前生效时段电费）、`servicePrice`（兼容字段，等于快充服务费）、`totalPrice`（兼容字段，等于快充当前合计单价）、`minTotalPrice`（有慢充时取快慢充较低者，供 `low_price` 排序）；
+  - `fastPricing`：`{"chargeType": "fast", "powerKw": 180, "periodLabel", "currentTimeRange", "elecPrice", "servicePrice", "totalPrice", "priceSchedule": [{"period", "timeRange", "elecPrice", "servicePrice", "totalPrice", "isCurrent"}]}`；
+  - `slowPricing`：无慢充枪时为 `null`，有慢充枪时结构同上（`chargeType: "slow"`, `powerKw: 7`）；
+  - 每把枪对象新增 `elecPrice`、`servicePrice`、`totalPrice`（按该枪 `type` 为 `fast`/`slow` 对应实时单价，运维端 `hardware_only` 剔除上述价格字段）。
+- `GET /api/scan?code=...`：顶层 `periodLabel`、`currentTimeRange`、`elecPrice`、`servicePrice`、`totalPrice`、`priceSchedule` 按所扫充电枪的 `type`（快充或慢充）返回对应实时单价与完整分时价表。
+- `POST /api/orders/start`：按所选枪口 `type` 锁定快充或慢充对应的实时 `elecPrice` 与 `servicePrice`，`expectedTotalPrice / expectedElecPrice / expectedServicePrice` 均对照该枪类型实时单价校验，订单对象附带 `chargeType`（`"fast" | "slow"`）与 `periodLabel`。
+- `POST /api/enterprise/stations/{stationId}/price`：输入 `{"elecPrice": ..., "fastServicePrice"?: ..., "servicePrice"?: ..., "slowServicePrice"?: ...}`（兼容旧字段 `servicePrice` 作为 `fastServicePrice` 别名），同步更新该站当前时段的共享电费及快/慢充服务费，不影响已在充订单锁定的单价。
+

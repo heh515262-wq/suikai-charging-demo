@@ -3,32 +3,36 @@
 import re
 from collections import Counter
 
-from .ledger import subledger, total
+from .guide import guide, opening
+from .ledger import cents, subledger, total
 from .power import gun_view, power_summary
-from .seed import MERCHANTS
+from .seed import MERCHANTS, current_period, tariff
 
 
 FINANCE = re.compile(
-    r"price|amount|fee|revenue|balance|ledger|settle|withdraw|wallet|prepay|refund|freeze|topup|bill|rmb|cny|usd|[¥￥$元圆]|"
+    r"price|pricing|periodLabel|currentTimeRange|isCurrent|amount|fee|revenue|balance|ledger|settle|withdraw|wallet|prepay|refund|freeze|topup|bill|rmb|cny|usd|[¥￥$元圆]|"
     r"分账|金额|余额|价格|电价|收费|费用|电费|服务费|账本|营收|提现|清分|退款|充值|支付|冻结|预付|扣款|扣费|多扣|退差|退回|钱包|账单|实扣|实收|单价|块钱|付了|花了|总计|合计|一共|总共|"
     r"[零一二三四五六七八九十百千万两壹贰叁肆伍陆柒捌玖拾佰仟\d]+\s*[块毛角分元圆钱币]|"
     r"\d+\.\d{1,2}",
     re.I,
 )
 ANY_NUM = re.compile(r"\d")
+POWER_TEXT = re.compile(r"功率|负载|千瓦|kW|livePower|loadPercent", re.I)
 
 
 def ops_text(value, strict_numbers=False):
     # 工单和车牌来自用户输入，按整段隐藏，避免只移除货币符号而留下金额。
     if not value:
         return value
-    if FINANCE.search(value) or (strict_numbers and ANY_NUM.search(value)):
+    if FINANCE.search(value) or POWER_TEXT.search(value) or (strict_numbers and ANY_NUM.search(value)):
         return "已隐藏"
     return value
 
 
 def ops_gun(gun):
-    return dict(gun_view(gun), faultReason=ops_text(gun["faultReason"], strict_numbers=True))
+    # 电压和电流组合可还原实时功率，运维只返回设备标识、额定值、状态和 SOC。
+    fields = ("gunId", "gunCode", "label", "type", "powerKw", "status", "currentSoc")
+    return dict({k: gun[k] for k in fields}, faultReason=ops_text(gun["faultReason"], strict_numbers=True))
 
 
 def ops_job(job):
@@ -39,7 +43,11 @@ def ops_job(job):
     )
 
 
-def station_view(station, hardware_only=False):
+PRICE_FIELDS = ("elecPrice", "servicePrice", "totalPrice")
+TARIFF_FIELDS = (*PRICE_FIELDS, "periodLabel", "currentTimeRange", "priceSchedule")
+
+
+def station_view(station, hardware_only=False, current=None):
     guns = [ops_gun(g) if hardware_only else gun_view(g) for g in station["guns"]]
     fast = sum(g["type"] == "fast" for g in guns)
     idle = [g for g in guns if g["status"] == "idle"]
@@ -59,11 +67,22 @@ def station_view(station, hardware_only=False):
         result = {k: station[k] for k in fields}
         result["queueVehicles"] = [ops_text(v) for v in station["queueVehicles"]]
     else:
-        result = station.copy()
-    result.update(guns=guns, **power_summary(guns, "livePowerKw", "powerKw"))
+        current = current or current_period()
+        fast_price = tariff(station, "fast", current)
+        slow_price = tariff(station, "slow", current)
+        result = {k: v for k, v in station.items() if k != "rates"}
+        result.update({k: fast_price[k] for k in TARIFF_FIELDS})
+        result.update(fastPricing=fast_price, slowPricing=slow_price,
+                      minTotalPrice=min(p["totalPrice"] for p in (fast_price, slow_price) if p),
+                      nextLowPeriodTip=f"00:00-08:00 低谷电价 ¥{fast_price['priceSchedule'][0]['totalPrice']:.2f}/度")
+        for gun in guns:
+            price = result[gun["type"] + "Pricing"]
+            gun.update({k: price[k] for k in PRICE_FIELDS})
+        result.update(power_summary(guns, "livePowerKw", "powerKw"))
+    result["guns"] = guns
     if faults:
         health = "fault"
-    elif result["loadPercent"] >= 80:
+    elif not hardware_only and result["loadPercent"] >= 80:
         health = "overload"
     elif count or not free:
         health = "queuing"
@@ -77,15 +96,19 @@ def station_view(station, hardware_only=False):
     return result
 
 
-def public_stations(stations, mode, keyword):
-    rows = [station_view(s) for s in stations
+def public_stations(state, mode, keyword):
+    current = current_period()
+    rows = [station_view(s, current=current) for s in state.stations.values()
             if any(keyword in s[key] for key in ("name", "district", "address"))]
+    for row in rows:
+        sid = row["id"]
+        row["guide"] = guide(state.guides[sid], state.reviews[sid], state.review_versions[sid])
     if mode == "no_queue":
-        rows = [s for s in rows if s["freeTotalGuns"]]
+        rows = [s for s in rows if s["freeTotalGuns"] and s["guide"]["isOpen"]]
     elif mode == "free_parking":
         rows = [s for s in rows if s["freeParking"]]
     elif mode == "low_price":
-        rows.sort(key=lambda s: s["totalPrice"])
+        rows.sort(key=lambda s: s["minTotalPrice"])
     summary = dict(stationCount=len(rows), totalFreeGuns=sum(s["freeTotalGuns"] for s in rows),
                    totalGuns=sum(s["totalGuns"] for s in rows),
                    queuingStationCount=sum(s["statusTag"] == "queuing" for s in rows),
@@ -95,12 +118,42 @@ def public_stations(stations, mode, keyword):
     return dict(stations=rows, summary=summary)
 
 
+def visible_stations(state, user):
+    return {sid: s for sid, s in state.stations.items()
+            if user["role"] != "merchant" or s["merchantId"] == user["merchantId"]}
+
+
+def energy_report(state, user, period, selected, station_id):
+    """从可见的已结算流水汇总。逐笔按百分之一度、分累加，不按现价重算。"""
+    stations = visible_stations(state, user)
+    width = {"history": 7, "month": 10, "day": 13}[period]
+    by_station = {sid: [] for sid in stations if not station_id or station_id == sid}
+    by_time = {}
+    rows = []
+    for row in state.records:
+        sid, at = row["stationId"], row["settledAt"]
+        if sid not in by_station or not at.startswith(selected):
+            continue
+        rows.append(row)
+        by_station[sid].append(row)
+        by_time.setdefault(at[:width], []).append(row)
+
+    def summary(records):
+        return dict(orderCount=len(records), kwh=sum(cents(r["kwh"]) for r in records) / 100,
+                    elecFee=total(records, "gridElecAmount"))
+
+    return dict(period=period, date=selected, stationId=station_id, totals=summary(rows),
+                breakdown=[dict(key=k, **summary(by_time[k])) for k in sorted(by_time, reverse=True)],
+                stations=[dict(stationId=sid, stationName=stations[sid]["name"], **summary(items))
+                          for sid, items in by_station.items()])
+
+
 def dashboard(state, user):
     role = user["role"]
     mid = user["merchantId"]
-    visible = {sid: s for sid, s in state.stations.items()
-               if role != "merchant" or s["merchantId"] == mid}
-    stations = [station_view(s, hardware_only=role == "ops") for s in visible.values()]
+    visible = visible_stations(state, user)
+    current = current_period() if role != "ops" else None
+    stations = [station_view(s, hardware_only=role == "ops", current=current) for s in visible.values()]
     jobs = [w for w in state.jobs if w["stationId"] in visible]
     pending = Counter(w["stationId"] for w in jobs if w["status"] != "resolved")
     for station in stations:
@@ -111,14 +164,25 @@ def dashboard(state, user):
                    faultGuns=sum(s["faultGuns"] for s in stations),
                    totalQueuingCars=sum(s["queueCount"] for s in stations),
                    faultStationCount=sum(s["faultGuns"] > 0 for s in stations),
-                   overloadStationCount=sum(s["healthStatus"] == "overload" for s in stations),
                    openWorkOrderCount=sum(pending.values()))
-    metrics.update(power_summary(stations, "totalLivePowerKw", "ratedCapacityKw"))
     result = dict(roleView=role, metrics=metrics, stations=stations, workOrders=jobs,
                   clearingLedger=None)
     if role == "ops":
         result["workOrders"] = [ops_job(job) for job in jobs]
         return result
+
+    metrics.update(power_summary(stations, "totalLivePowerKw", "ratedCapacityKw"))
+    metrics["overloadStationCount"] = sum(s["healthStatus"] == "overload" for s in stations)
+    for station in stations:
+        sid = station["id"]
+        reviews = state.reviews[sid]
+        station["management"] = dict(**opening(state.guides[sid]), reviewCount=len(reviews),
+                                     pendingCount=sum(not r.get("replies") for r in reviews.values()),
+                                     reviewVersion=state.review_versions[sid])
+        for gun in station["guns"]:
+            if gun["status"] == "charging":
+                gun["chargeSessionId"] = state.charge_sessions[gun["gunId"]]
+                gun["hasOrder"] = gun["chargeSessionId"] in state.orders
 
     records = [r for r in state.records if r["stationId"] in visible]
     withdrawals = [w for w in state.withdrawals if role != "merchant" or w["merchantId"] == mid]

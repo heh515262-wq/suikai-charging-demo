@@ -8,11 +8,18 @@ const escapeHtml = v => String(v ?? "").replace(/[&<>"']/g, c => ({
 const money = n => "¥" + n.toFixed(2);
 const kw = n => n.toFixed(1) + " kW";
 const icons = {
+  star:"M12 2l3.1 6.3 7 .99-5.05 4.94 1.2 6.97L12 17.9l-6.25 3.3 1.2-6.97L1.9 9.29l7-.99Z",
+  photo:"M3 4h18v16H3ZM3 16l5-5 5 5 3-3 5 5M15 8a1.5 1.5 0 1 0 3 0 1.5 1.5 0 1 0-3 0",
+  clock:"M12 2a10 10 0 1 0 0 20 10 10 0 1 0 0-20M12 6v6l4 2",
+  download:"M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5",
   parking:"M7 21V3h7a6 6 0 1 1 0 12H7",
   plus:"M4 12h16M12 4v16",minus:"M4 12h16",
   expand:"M3 9V3h6m6 0h6v6M3 15v6h6m6 0h6v-6",
   collapse:"M9 3v6H3m12-6v6h6M9 21v-6H3m12 6v-6h6",
   settings:"M3 6h8m4 0h6M3 18h3m4 0h11M3 12h13m4 0h1M11 4h4v4h-4ZM6 16h4v4H6Zm10-6h4v4h-4Z",
+  energy:"M4 3v18h17M9 16v-5m5 5V6m5 10V9",
+  stopGun:"M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20M9 9h6v6H9Z",
+  switchAccount:"M3 7h17l-4-4M21 17H4l4 4",
   lock:"M5 10h14v11H5ZM8 10V7a4 4 0 0 1 8 0v3m-4 4v3",
   bell:"M4 17h16l-2-4V9a6 6 0 0 0-12 0v4Zm6 3q2 3 4 0",
   devices:"M14 17H2V4h17v4M6 21h6m-3-4v4m6-10h7v11h-7Z",
@@ -43,13 +50,15 @@ const icon = name => `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><
 $$("[data-icon]").forEach(el => el.innerHTML = icon(el.dataset.icon));
 const tag = (text, color = "") => `<span class="tag ${color}">${text}</span>`;
 const actionIcons = {
+  editGuide:"photo", manageReviews:"star", reply:"back", refreshReviews:"refresh", removePhoto:"close",
+  profile:"user", report:"energy", rate:"star", reviews:"star", guide:"photo", exportBill:"download",
   account:"user",loginGun:"user",logout:"logout",close:"close",dismiss:"close",home:"refresh",locate:"focus",
   scan:"scan",identify:"plug",station:"pin",settings:"settings",transactions:"receipt",receipt:"receipt",
   join:"plus",cancel:"close",stop:"battery",fault:"wrench",topup:"plus",clear:"refresh",password:"lock",
   revoke:"logout",diagnose:"wrench",unlock:"check",accept:"check",resolve:"wrench",price:"settings",
-  withdraw:"wallet",approve:"check",reject:"close",health:"grid"
+  withdraw:"wallet",approve:"check",reject:"close",health:"grid",period:"energy",drill:"arrow"
 };
-const tabIcons = {map:"map",stations:"shop",power:"bolt",jobs:"wrench",ledger:"wallet"};
+const tabIcons = {map:"map",stations:"shop",power:"bolt",energy:"energy",jobs:"wrench",ledger:"wallet"};
 const button = (action, label, value = "", style = "") =>
   `<button type="button" data-do="${action}" data-value="${escapeHtml(value)}" class="${style}">${label.startsWith("<i>") || label.startsWith("<svg") ? "" :
     icon(action === "tab" ? tabIcons[value] : actionIcons[action] || action)}${label}</button>`;
@@ -91,11 +100,11 @@ function close(p) {
   p.dialog = "";
   if (p === car) stopCamera();
 }
-function sheet(p, id, title, content) {
+function sheet(p, id, title, content, back = "") {
   close(p);
   p.dialog = id;
   const el = $(".sheet", p.root);
-  el.innerHTML = `<header class="between"><h3>${title}</h3>
+  el.innerHTML = `<header class="between">${back}<h3>${title}</h3>
     <button data-do="close" aria-label="关闭">${icon("close")}关闭</button></header>${content}`;
   $(".shade", p.root).hidden = false;
   el.scrollTop = 0;
@@ -121,11 +130,16 @@ function setSession(p, token, user) {
     p.tab = "map";
     p.filter = "all";
     p.focusStation = null;
+    p.energyQuery = {period:"history"};
+    $("#tabs").scrollLeft = 0;
     p.map.expand(false);
     $("#overview").scrollTop = 0;
     $("#content").scrollTop = 0;
     renderEnterprise();
-  } else renderCustomer();
+  } else {
+    p.report = null;
+    renderCustomer();
+  }
 }
 function showError(p, error) {
   if (error.status === 401 && p.token && !error.login) setSession(p, "", null);
@@ -155,14 +169,20 @@ async function readPortal(p, force = false) {
   const current = () => p.seq === seq && p.token === token;
   p.reading = seq;
   try {
-    const data = await api(p.path, token);
+    const query = p === ent && p.tab === "energy" ? p.energyQuery : null;
+    const [data, report] = await Promise.all([
+      api(p.path, token),
+      query ? api("/api/enterprise/energy?" + new URLSearchParams(query), token) : null
+    ]);
     if (!current()) return;
+    if (report && p.tab === "energy") data.energy = report;
     if (p === ent && data.roleView !== p.user.role) return setSession(p, "", null);
     const prev = p.data?.activeOrder?.orderId;
     const queue = p.data?.activeQueue;
     p.data = data;
     if (p === ent) return renderEnterprise();
     p.user.plateNumber = data.settings.plateNumber;
+    if (data.profile) p.user.displayName = data.profile.displayName;
     renderCustomer();
     if (prev && !data.activeOrder) {
       const done = data.orders.find(o => o.orderId === prev);
@@ -270,11 +290,47 @@ function project({lat,lng}) {
 }
 const clamp = (v, low, high) => Math.max(low, Math.min(high, v));
 const position = [476,181]; // 天河模拟位置
+// 窄屏下相邻站的双行标记会相交，沿重叠较小的方向各让一半。
+function separatePins(items, width, height) {
+  for (let pass = 0; pass < 4; pass++) {
+    let moved = false;
+    for (let i = 0; i < items.length; i++) {
+      for (let j = i+1; j < items.length; j++) {
+        const a = items[i], b = items[j];
+        const x = width + 4 - Math.abs(b.x-a.x), y = height + 4 - Math.abs(b.y-a.y);
+        if (x <= 0 || y <= 0) continue;
+        const axis = x < y ? "x" : "y";
+        const shift = (a[axis] < b[axis] ? 1 : -1) * Math.min(x,y)/2;
+        a[axis] -= shift;
+        b[axis] += shift;
+        moved = true;
+      }
+    }
+    if (!moved) break;
+  }
+}
+function priceText(s) {
+  return "快 " + money(s.fastPricing.totalPrice) +
+    (s.slowPricing ? " · 慢 " + money(s.slowPricing.totalPrice) : "") + "/度";
+}
+function priceSummary(s) {
+  return `<span class="price-summary">${tag(s.periodLabel)}<b>${priceText(s)}</b></span>`;
+}
+function gunCounts(s) {
+  const fast = `${s.freeFastGuns}/${s.totalFastGuns}`;
+  const slow = `${s.freeSlowGuns}/${s.totalSlowGuns}`;
+  return {
+    marker: `<span>快 ${fast}</span>` + (s.totalSlowGuns ?
+      `<span class="slow">慢 ${slow}</span>` : '<span class="absent">无慢充</span>'),
+    text: `快充空闲 ${fast} · ` + (s.totalSlowGuns ? `慢充空闲 ${slow}` : "无慢充")
+  };
+}
 function createMap(p, root) {
   const customer = p === car;
   root.append($("#city-map").content.cloneNode(true));
   const frame = $(".map-frame",root), pane = $(".map-window",frame), world = $(".world",pane);
   const pins = $(".pins",pane), card = $(".map-card",frame);
+  if (customer) pane.insertAdjacentHTML("beforeend", '<span class="gun-key">空闲 / 总数</span>');
   const pattern = $("pattern",world);
   pattern.id = p.name + "-streets";
   $(".blocks",world).setAttribute("fill", "url(#" + pattern.id + ")");
@@ -298,15 +354,16 @@ function createMap(p, root) {
   }
   function detail(s) {
     card.hidden = !s;
-    if (!s) return;
+    if (!s) return paint(card, "");
     const head = '<div class="between"><h3>' + s.name + '</h3>' + button("dismiss","关闭") + '</div>';
     const faults = s.guns.filter(g => g.status === "fault");
     paint(card, head + (customer ?
-      `<small>${s.address}</small><div class="between"><b>空闲 ${s.freeTotalGuns} / ${s.totalGuns} 枪 · 排队 ${s.queueCount} 车</b>
-        <strong class="mint">${money(s.totalPrice)}/度</strong></div>
+      `<small>${s.address}</small><b>${gunCounts(s).text}</b>
+        <div class="between wrap">${priceSummary(s)}<span>${s.guide?.isOpen === false ? s.guide.hours : "排队 " + s.queueCount + " 车"}</span></div>
         ${button("station","查看场站",s.id,"primary")}` :
       `<div class="row wrap"><b class="health ${s.healthStatus}">${healthLabels[s.healthStatus]}</b>
-        <b>${kw(s.totalLivePowerKw)}</b>负载 ${s.loadPercent}% · 待办 ${s.openWorkOrderCount} 单</div>
+        ${s.loadPercent == null ? "在充 "+s.chargingGuns+" 枪" :
+          `<b>${kw(s.totalLivePowerKw)}</b>负载 ${s.loadPercent}%`} · 待办 ${s.openWorkOrderCount} 单</div>
         <div class="issues">${faults.map(g => '<div>' + g.label + ' · ' + escapeHtml(g.faultReason) + '</div>').join("") ||
           "无故障枪 · 排队 " + s.queueCount + " 车"}</div>
         ${button("diagnose",ent.data.roleView === "merchant" ? "查看站内枪口" : "处理工单",s.id,"primary")}`));
@@ -315,7 +372,7 @@ function createMap(p, root) {
     w = pane.clientWidth;
     h = pane.clientHeight;
     if (!w || !h) return;
-    sx = Math.min(w * 1.08, h * 2.1) / 800 * zoom;
+    sx = Math.min(w * (customer ? .98 : 1.08), h * 2.1) / 800 * zoom;
     sy = Math.min(h, w * 1.16) / 560 * zoom;
     dx = clamp(dx,-365*sx,365*sx);
     // 南侧站点也需要在详情卡上方留出可见区域。
@@ -326,26 +383,37 @@ function createMap(p, root) {
     world.style.setProperty("--label-scale", Math.sqrt(sy/sx));
     world.style.setProperty("--label-height", Math.sqrt(sx/sy));
     const size = Math.min(28, sy / zoom * 49, sx / zoom * 77);
-    pins.style.setProperty("--dot",size+"px");
+    const pinWidth = customer ? 44 : size, pinHeight = customer ? 34 : size;
+    pins.style.setProperty("--pin-width",pinWidth+"px");
+    pins.style.setProperty("--dot",pinHeight+"px");
     const items = rows.map(s => {
       const [x,y] = projectScreen(project(s));
       const active = selected === s.id;
-      const state = customer ? (s.freeTotalGuns ? "normal" : "queuing") : s.healthStatus;
-      const count = customer ? s.freeTotalGuns || "排" : {fault:s.faultGuns,overload:"高",queuing:"排",normal:"✓"}[state];
-      const info = customer ? `闲${s.freeTotalGuns} · ${money(s.totalPrice)}` :
-        state === "fault" ? `故障 ${s.faultGuns} 枪` : healthLabels[state] + " " + s.loadPercent + "%";
-      const name = shortName(s.id);
-      return {s,x,y,active,state,count,info,name};
+      const closed = customer && s.guide?.isOpen === false;
+      const state = customer ? (closed ? "closed" : s.freeTotalGuns ? "normal" : "queuing") : s.healthStatus;
+      const guns = customer && gunCounts(s);
+      const count = closed ? (s.guide.mode === "paused" ? "<span>暂停</span><span>营业</span>" :
+        "<span>休息中</span><span>" + s.guide.hours.slice(0,5) + " 开</span>") :
+        customer ? guns.marker : {fault:s.faultGuns,overload:"高",queuing:"排",normal:"✓"}[state];
+      const info = customer ? priceText(s) :
+        state === "fault" ? `故障 ${s.faultGuns} 枪` : healthLabels[state] +
+          (s.loadPercent == null ? ` · 闲 ${s.freeTotalGuns} 枪` : " " + s.loadPercent + "%");
+      const name = shortName(s.id) + (customer ? " · " + s.periodLabel : "");
+      const title = closed ? `${s.name} · 休息中 · ${s.guide.hours}` :
+        customer ? `${s.name} · ${guns.text} · 排队 ${s.queueCount} 车 · ${s.periodLabel} · ${info}` : `${s.name} · ${info}`;
+      return {s,x,y,active,state,count,info,name,title};
     });
+    if (customer) separatePins(items,pinWidth,pinHeight);
     // 气泡优先向留白处展开，避让邻站点和已放置的标签。
-    const occupied = items.map(({x,y}) => [x-size/2,y-size/2,size,size]);
+    const occupied = items.map(({x,y}) => [x-pinWidth/2,y-pinHeight/2,pinWidth,pinHeight]);
+    if (customer) occupied.push([0,0,74,30]);
     const [locX,locY] = projectScreen(position);
     const located = customer && car.data?.settings.locationGranted;
     if (located) occupied.push([locX-10,locY-10,20,20]);
-    const html = items.sort((a,b) => b.active-a.active).map(({s,x,y,active,state,count,info,name}) => {
+    const html = items.sort((a,b) => b.active-a.active).map(({s,x,y,active,state,count,info,name,title}) => {
       let label = "";
       if (active || (zoom >= 1.35 && x >= 0 && x <= w && y >= 0 && y <= h)) {
-        const width = 106, height = 39, gap = size/2+4;
+        const width = customer ? 160 : 106, height = 39, gap = pinWidth/2+4;
         const sides = [[x+gap,y-20],[x-width-gap,y-20],[x-width/2,y-height-gap],[x-width/2,y+gap]];
         for (const shift of [14,-14,28,-28]) {
           sides.push([x+gap,y-20+shift],[x-width-gap,y-20+shift],
@@ -359,11 +427,13 @@ function createMap(p, root) {
           return cost;
         }
         const [a,b] = sides.find(side => !score(side)) || sides.sort((a,b) => score(a)-score(b))[0];
-        occupied.push([a,b,width,height]);
-        label = `<span class="bubble" style="left:${a-x}px;top:${b-y}px">${name}<small>${info}</small></span>`;
+        if (!customer || !score([a,b])) {
+          occupied.push([a,b,width,height]);
+          label = `<span class="bubble" style="left:${a-x}px;top:${b-y}px">${name}<small>${info}</small></span>`;
+        }
       }
       return `<button class="pin ${state} ${active ? "selected" : ""}" data-do="select" data-value="${s.id}"
-        style="left:${x}px;top:${y}px" title="${s.name} · ${info}" aria-label="${s.name} · ${info}">
+        style="left:${x}px;top:${y}px" title="${title}" aria-label="${title}">
         <span class="dot">${count}</span>${label}</button>`;
     }).join("");
     paint(pins,html + (located ?
@@ -396,6 +466,7 @@ function createMap(p, root) {
   }
   function update(list) {
     rows = list;
+    if (!list.length) paint(pins, "");
     const setting = customer ? car.data?.settings.defaultMapStyle : "standard";
     if (preferred !== setting || !style) {
       preferred = setting;
@@ -464,26 +535,37 @@ let filter = "all", stations = [], stationSeq = 0, debounce;
 async function loadStations() {
   const seq = ++stationSeq;
   const keyword = $("#keyword").value.trim();
+  const nearest = filter === "nearest";
+  const stationFilter = nearest ? "all" : filter;
   try {
     const [data, all] = await Promise.all([
-      api("/api/stations?" + new URLSearchParams({filter, keyword})),
-      filter !== "all" || keyword ? api("/api/stations") : null
+      api("/api/stations?" + new URLSearchParams({filter: stationFilter, keyword})),
+      stationFilter !== "all" || keyword ? api("/api/stations") : null
     ]);
     if (seq !== stationSeq) return;
     $("#sync").textContent = "实时同步";
-    const {summary: m, stations: list} = data;
     stations = (all || data).stations;
-    car.visible = list;
-    car.map.update(list);
-    paint($("#summary"), `<span>场站 <b>${m.stationCount}</b></span><span>空闲 <b class="mint">${m.totalFreeGuns}</b> / ${m.totalGuns} 枪</span><span>排队 <b class="orange">${m.totalQueuingCars}</b> 车</span>`);
+    car.visible = data.stations;
+    car.map.update(car.visible);
+    const list = nearest ? [...car.visible].sort((a,b) => a.distanceKm - b.distanceKm) : car.visible;
     paint($("#stations"), list.map(s => `<button class="station card stack" data-do="station" data-value="${s.id}">
-      <div class="between"><div><h3>${icon("pin")}${s.name}</h3><small>${s.distanceKm} km · ${s.address}</small></div>
-      <strong class="mint">${money(s.totalPrice)}<small>/度</small></strong></div>
+      <div><h3>${icon("pin")}${s.name}</h3><small>${s.distanceKm} km · ${s.guide ? openingLabel(s.guide) + " · " : ""}${s.address}</small></div>
+      ${priceSummary(s)}
       <div class="row wrap">${tag("快充 " + s.freeFastGuns + "/" + s.totalFastGuns)}
       ${s.totalSlowGuns ? tag("慢充 " + s.freeSlowGuns + "/" + s.totalSlowGuns, "blue") : ""}
       ${s.freeTotalGuns ? "" : tag(`排 ${s.queueCount} 车 · ${s.estimatedWaitMinutes} 分钟`, "gold")}
-      <small>${s.parkingRule}</small></div></button>`).join("") || empty("未找到场站"));
+      <small>${s.parkingRule}</small><span class="station-more">详情 ${icon("arrow")}</span></div></button>`).join("") || empty("未找到场站"));
     if (car.dialog === "station" && !car.busy) stationSheet(car.stationId, true);
+    if (car.dialog === "guide") {
+      const s = stations.find(s => s.id === car.stationId);
+      if (s?.guide?.version !== car.guideVersion) stationGuide(car.stationId,car.photoIndex);
+    }
+    if (car.dialog === "reviews") {
+      const list = $("#reviews");
+      const s = stations.find(s => s.id === list.dataset.id);
+      refreshReviewList(list,s?.guide?.reviewVersion);
+    }
+    if (car.dialog === "confirm" && !car.busy) refreshGunPrice();
   } catch {
     if (seq === stationSeq) $("#sync").textContent = "连接中断";
   }
@@ -497,34 +579,173 @@ $("#filters").onclick = e => {
   const choice = e.target.closest("button");
   if (!choice) return;
   filter = choice.dataset.filter;
-  $$("#filters button").forEach(b => b.classList.toggle("on", b === choice));
+  for (const b of $$("#filters button")) {
+    b.classList.toggle("on", b === choice);
+    b.setAttribute("aria-pressed", b === choice);
+  }
   loadStations();
 };
 const statusName = {charging: "在充", fault: "故障", idle: "空闲"};
 const stateTag = g => tag(statusName[g.status], {charging:"blue",fault:"red"}[g.status]);
+function openingLabel(g) {
+  const status = g.mode === "paused" ? "暂停营业" : !g.isOpen ? "休息中" : g.hours.startsWith("24") ? "24 小时营业" : "营业中";
+  return `<b class="${g.isOpen ? "mint" : "orange"}">${status}</b>`;
+}
+const goBack = (action, value) => button(action,icon("back")+"返回",value,"sheet-back");
+const photoNames = ["场站入口","充电车位","充电设备"];
+const photoSlots = ["entrance","bays","equipment"];
+function stationPhoto(g, index) {
+  const src = g.photos?.[photoSlots[index]];
+  if (src) return `<img class="station-photo" alt="${photoNames[index]}" src="${escapeHtml(src)}">`;
+  // 离线相册按行区分地库、光伏棚和交通枢纽，按列区分视角。
+  const row = {garage:0, solar:1, hub:2}[g.scene];
+  return `<span class="station-photo" role="img" aria-label="${photoNames[index]}示意图"
+    style="--photo-x:${index*50}%;--photo-y:${row*50}%"></span>`;
+}
+function stationLinks(s) {
+  const g = s.guide;
+  if (!g) return '<small>新版场站资料需重启演示服务后查看</small>';
+  return `<div class="between hours"><span>${icon("clock")} ${g.hours} ${g.mode === "daily" ? openingLabel(g) : ""}</span><small>营业时间${g.published ? "" : " · 演示"}</small></div>
+    <div class="guide-links">
+      <button data-do="guide" data-value="${s.id}">${stationPhoto(g,firstPhoto(g))}
+        <span>实景与设施<small>入口、车位等</small></span>${icon("arrow")}</button>
+      <button data-do="reviews" data-value="${s.id}"><span>车主评价<small><b class="stars">★ ${g.rating.toFixed(1)}</b> · ${g.reviewCount} 条</small></span>${icon("arrow")}</button>
+    </div>`;
+}
+function firstPhoto(g) {
+  return Math.max(0,photoSlots.findIndex(key => g.photos?.[key]));
+}
+function stationGuide(id, index) {
+  const s = stations.find(item => item.id === id);
+  if (!s?.guide) return;
+  const g = s.guide;
+  index ??= firstPhoto(g);
+  car.stationId = id;
+  car.photoIndex = index;
+  car.guideVersion = g.version;
+  sheet(car,"guide","场站实景与设施",`<div class="stack guide-page">
+    <div><h3>${s.name}</h3><small>${s.address}</small></div>
+    <div class="gallery">${stationPhoto(g,index)}<span>${g.photos?.[photoSlots[index]] ? "场站实景" : "AI 示意图"}</span></div>
+    <div class="segment gallery-nav">${photoNames.map((label,i) =>
+      `<button data-do="photo" data-value="${i}" aria-pressed="${i===index}" class="${i===index?"on":""}">${label}</button>`).join("")}</div>
+    <div class="access-note">${icon("pin")} ${escapeHtml(g.entrance)}</div>
+    ${line("营业时间",g.hours)}${line("停车规则",s.parkingRule)}
+    <h4>配套设施</h4><div class="row wrap">${g.facilities.map(f => tag(escapeHtml(f),"blue")).join("") || "<small>暂无配套设施信息</small>"}</div>
+    <small>${g.published ? "场站资料由运营方提供，请以现场为准。" : "图片及场站资料仅供演示，请以现场为准。"}</small>
+    ${button("station","返回场站详情",id,"primary")}
+  </div>`,goBack("station",id));
+}
+function reviewCard(r, action = "") {
+  return `<article class="item"><div class="between"><b class="stars" aria-label="${r.rating} 星">${"★".repeat(r.rating)}${"☆".repeat(5-r.rating)}</b>
+    <small>${r.sample ? "示例评价" : "匿名车主 · " + r.createdAt.slice(0,10)}</small></div>
+    ${r.comment ? `<div class="review-text">${escapeHtml(r.comment)}</div>` : "<small>仅评分</small>"}
+    ${(r.replies || []).map(reply => `<div class="official-reply">
+      <div class="between"><b>${reply.role === "merchant" ? "商家回复" : "平台回复"}</b><small>${reply.updatedAt.slice(0,16)}</small></div>
+      <div class="review-text">${escapeHtml(reply.text)}</div></div>`).join("")}${action}</article>`;
+}
+function stationReviews(id, back = goBack("station",id)) {
+  const s = stations.find(item => item.id === id);
+  const eligible = car.data?.orders.find(o => o.stationId === id && o.status === "completed" && !o.review);
+  sheet(car,"reviews","车主评价",`<div class="stack"><h3>${s.name}</h3>
+    ${eligible ? button("rate","评价最近一次充电",eligible.orderId,"primary") :
+      "<small>每笔订单结算后，可在充电账单中匿名评价一次。</small>"}
+    <div id="reviews" data-id="${id}">正在读取评价…</div></div>`,back);
+  refreshReviewList($("#reviews"));
+}
+async function refreshReviewList(list, version) {
+  if (!list || list.loading || (list.result && list.result.version === version)) return;
+  const manage = list.id === "managed-reviews";
+  list.loading = true;
+  try {
+    const path = (manage ? enterprise : "/api") + "/stations/"+list.dataset.id+"/reviews";
+    const result = await api(path,manage ? ent.token : "");
+    if (!list.isConnected) return;
+    list.result = result;
+    if (manage) return renderManagedReviews(list);
+    paint(list,`<div class="score"><b>★ ${result.rating.toFixed(1)}</b> · ${result.reviews.length} 条评价</div>` +
+      result.reviews.map(r => reviewCard(r)).join(""));
+  } catch (error) {
+    if (list.isConnected) {
+      list.result = null;
+      if (manage && error.status === 401) return showError(ent,error);
+      paint(list,button("refreshReviews","读取失败，点击重试"));
+    }
+  } finally {
+    list.loading = false;
+  }
+}
+function rateOrder(o) {
+  const back = car.dialog === "reviews" ? goBack("reviews",o.stationId) :
+    car.dialog === "receipt" ? goBack("receipt",o.orderId) :
+    car.dialog === "report" ? goBack("report","resume") : "";
+  sheet(car,"rate","评价场站",`<form data-form="rate" data-id="${o.orderId}" data-origin="${car.dialog || "mine"}" class="stack">
+    <div><h3>${o.stationName}</h3><small>${o.endedAt} · ${o.gunLabel}</small></div>
+    <fieldset class="rating"><legend>本次充电体验如何？</legend>
+      ${["很不满意","不满意","一般","满意","非常满意"].map((t,i) =>
+        `<label><input type="radio" name="rating" value="${i+1}" required><span>★</span>${t}</label>`).join("")}
+    </fieldset>
+    <label>体验分享（选填）<textarea name="comment" maxlength="200" rows="4" placeholder="入口好找吗？车位、设备和服务怎么样？"></textarea></label>
+    <small>评价将匿名公开，请勿填写手机号、车牌等个人信息。</small>
+    <button class="primary">${icon("star")}提交评价</button>
+  </form>`,back);
+}
+function tariffTable(price) {
+  return `<table class="tariff-table" aria-label="${price.chargeType === "slow" ? "慢充" : "快充"}分时计价（元/度）">
+    <thead><tr><th>时段</th><th>广州时间</th><th>电费</th><th>服务费</th><th>合计</th></tr></thead>
+    <tbody>${price.priceSchedule.map(row => `<tr class="${row.isCurrent ? "current" : ""}">
+      <td>${row.period}${row.isCurrent ? "<b>当前</b>" : ""}</td>
+      <td>${row.timeRange.split(/\s+\/\s+|\s+/).map(t => `<span>${t}</span>`).join("")}</td>
+      <td>${row.elecPrice.toFixed(2)}</td><td>${row.servicePrice.toFixed(2)}</td>
+      <td>${row.totalPrice.toFixed(2)}</td></tr>`).join("")}</tbody>
+  </table>`;
+}
+function liveTariff(prices, selected) {
+  const current = prices.find(p => p.chargeType === selected) || prices[0];
+  const choices = prices.map(p => {
+    const fast = p.chargeType === "fast";
+    const power = p.powerKw + " kW";
+    const title = prices.length === 1 ? power + (fast ? " 直流快充" : " 交流慢充") :
+      (fast ? "快充 " : "慢充 ") + power;
+    const content = `<span>${icon(fast ? "bolt" : "plug")}${title}</span>
+      <strong>${money(p.totalPrice)}<small>/度</small></strong>
+      <span class="price-parts"><span>电费 ${money(p.elecPrice)}</span><span>服务费 ${money(p.servicePrice)}</span></span>`;
+    return prices.length === 1 ? `<div class="rate">${content}</div>` :
+      `<button type="button" class="rate" data-do="tariff" data-value="${p.chargeType}"
+        aria-pressed="${p === current}">${content}</button>`;
+  }).join("");
+  return `<section class="tariff">
+    <div class="between wrap"><b>${icon("clock")} 当前${current.periodLabel} · ${current.currentTimeRange}</b><small>广州时间</small></div>
+    <div class="rate-options">${choices}</div>
+    <div class="between"><b>${current.chargeType === "fast" ? "快充" : "慢充"}分时计价</b><small>元/度</small></div>
+    ${tariffTable(current)}
+  </section>`;
+}
 function stationSheet(id, refresh = false) {
   const s = stations.find(item => item.id === id);
   if (!s) return;
   car.stationId = id;
-  if (!refresh) sheet(car, "station", s.name, '<div id="station-detail" class="stack"></div>');
+  if (!refresh) {
+    car.tariffType = "fast";
+    sheet(car, "station", s.name, '<div id="station-detail" class="stack"></div>');
+  }
   const details = $("#station-detail");
-  const open = $("details", details)?.open;
   const own = car.data?.activeQueue?.stationId === id;
+  const closed = s.guide?.isOpen === false;
   paint(details, `<small>${s.address}</small>
-    <div class="between">${tag(s.parkingRule, "blue")}<b>${s.periodLabel} · ${money(s.totalPrice)}/度</b></div>
-    <details><summary>分时电价 · ${s.nextLowPeriodTip}</summary>
-    ${table(["时段","时间","电费","服务费","合计"], s.priceSchedule.map(p =>
-      [p.period, p.timeRange, money(p.elecPrice), money(p.servicePrice), money(p.totalPrice)]))}</details>
-    ${!s.freeTotalGuns || own ? `<div class="stack notice">
+    ${liveTariff([s.fastPricing,s.slowPricing].filter(Boolean), car.tariffType)}
+    ${stationLinks(s)}
+    <div class="between"><h4>${icon("plug")} 站内枪口</h4>${tag(s.parkingRule, "blue")}</div>
+    ${closed ? '<b class="notice">当前未营业，开放后可选枪或排队</b>' : ""}
+    ${(!closed && !s.freeTotalGuns) || own ? `<div class="stack notice">
       ${line("排队 " + s.queueCount + " 车", s.estimatedWaitMinutes + " 分钟")}
       <div class="row wrap">${s.queueVehicles.map(v => tag(escapeHtml(v),"gold")).join("")}</div>
       ${button(own ? "cancel" : "join", own ? "取消排队" : "取号排队", id, "primary")}</div>` : ""}
-    ${s.guns.map(g => `<div class="between item"><div><b>${g.label} · ${g.powerKw} kW</b><small>${g.gunCode}</small></div>
-      <div class="row">${g.status === "idle" ? button("fault","报修",g.gunId) + button("identify","选枪",g.gunCode,"primary") :
+    ${s.guns.map(g => `<div class="between wrap item gun-choice"><div><b>${g.label} · ${g.powerKw} kW</b>
+      <small>${g.gunCode}</small><b class="mint">${g.type === "fast" ? "快充" : "慢充"} ${money(g.totalPrice)}/度</b></div>
+      <div class="row">${closed ? tag("休息中","gold") : g.status === "idle" ? button("fault","报修",g.gunId) + button("identify","选枪",g.gunCode,"primary") :
         g.status === "charging" ? tag(kw(g.livePowerKw) + " · " + g.currentSoc + "%","blue") :
           tag(escapeHtml(g.faultReason) || "故障", "red")}</div></div>`).join("")}
       <small>${s.merchantName}</small>`);
-  if (open) $("details", details).open = true;
 }
 
 let stream, cameraSeq = 0;
@@ -573,16 +794,37 @@ function identify(code) {
     if (current()) confirmGun(result);
   });
 }
+function refreshGunPrice() {
+  const panel = $("#gun-price");
+  if (!panel) return;
+  const station = stations.find(s => s.id === panel.dataset.station);
+  const gun = station?.guns.find(g => g.gunId === panel.dataset.gun);
+  if (!gun) return;
+  const price = station[gun.type + "Pricing"];
+  paint(panel,liveTariff([price]));
+  const form = $('#customer [data-form="start"]');
+  if (!form) return;
+  // 保留车主确认过的拆分价。变价后需要主动重新识别，不能静默接受新单价。
+  const changed = price.elecPrice !== Number(form.elements.expectedElecPrice.value) ||
+    price.servicePrice !== Number(form.elements.expectedServicePrice.value);
+  if (!station.guide.isOpen || changed) {
+    form.outerHTML = !station.guide.isOpen ? closedStation(station.guide.hours) :
+      button("identify","价格已变更，重新确认",gun.gunCode,"primary");
+  }
+}
+function closedStation(hours) {
+  return `<b class="notice">当前未营业 · ${hours}</b>${button("find","查找其他场站","","primary")}`;
+}
 function confirmGun(s) {
   const g = s.gun, wallet = car.data?.wallet, settings = car.data?.settings;
   const mode = settings?.defaultPayMode || "wallet";
   const needPwd = Boolean(wallet && settings && settings.passwordlessPay === false);
   sheet(car, "confirm", "确认枪口", `<div class="stack">
     <div class="between"><h3>${s.stationName}</h3>${stateTag(g)}</div>
-    ${line(g.label + " · " + g.gunCode, g.powerKw + " kW")}
-    ${line(s.periodLabel + " · " + s.parkingRule, money(s.totalPrice) + "/度")}
-    <small>电费 ${money(s.elecPrice)} ＋ 服务费 ${money(s.servicePrice)}</small>
-    ${g.status !== "idle" ? `<b>${g.status === "fault" ? escapeHtml(g.faultReason) : kw(g.livePowerKw) + " · SOC " + g.currentSoc + "%"}</b>
+    <small>${g.label} · ${g.gunCode} · ${s.parkingRule}</small>
+    <div id="gun-price" data-station="${s.stationId}" data-gun="${g.gunId}">
+      ${liveTariff([{...s, chargeType:g.type, powerKw:g.powerKw}])}</div>
+    ${s.isOpen === false ? closedStation(s.hours) : g.status !== "idle" ? `<b>${g.status === "fault" ? escapeHtml(g.faultReason) : kw(g.livePowerKw) + " · SOC " + g.currentSoc + "%"}</b>
       ${button("scan","重新扫码","","primary")}` : wallet ? `
       <form data-form="start" class="stack">
         <input type="hidden" name="stationId" value="${s.stationId}"><input type="hidden" name="gunId" value="${g.gunId}"><input type="hidden" name="expectedTotalPrice" value="${s.totalPrice}"><input type="hidden" name="expectedElecPrice" value="${s.elecPrice}"><input type="hidden" name="expectedServicePrice" value="${s.servicePrice}">
@@ -626,7 +868,7 @@ function account(resume = "") {
 function renderCustomer() {
   const d = car.data, order = d?.activeOrder, q = d?.activeQueue;
   car.map.update(car.visible || []);
-  $("#account").innerHTML = icon("user") + (d ? car.user.displayName + " · " + escapeHtml(d.settings.plateNumber) : "车主登录");
+  $("#account").innerHTML = icon(d?.profile?.avatar || "user") + (d ? escapeHtml(car.user.displayName) + " · " + escapeHtml(d.settings.plateNumber) : "车主登录");
   $("#sticky").hidden = (!order && !q) || car.tab === "active";
   $("#sticky").innerHTML = order ? icon("bolt") + `充电中 · SOC ${order.currentSoc}% · ${kw(order.livePowerKw)}   ›` :
     q ? icon("pin") + `排队 ${q.queueNo} · 前方 ${q.aheadCount} 车   ›` : "";
@@ -637,22 +879,116 @@ function renderCustomer() {
     return;
   }
   renderActive(order, q);
-  const {settings: s, wallet, orders} = d;
-  const bills = orders.filter(o => o.status === "completed");
+  const {settings: s, wallet, orders, profile} = d;
+  const month = chargingReport(orders,d.today?.slice(0,7));
+  const bills = orders.filter(o => o.status === "completed").slice(0,2);
   const html = `<div class="stack">
-    <div class="between profile"><div class="row"><i>${icon("user")}</i><div>
-      <h3>${car.user.displayName} · ${escapeHtml(s.plateNumber)}</h3><small>${escapeHtml(s.vehicleModel)}</small>
-    </div></div>${button("account","切换 / 退出")}</div>
+    <button class="between profile" data-do="profile"><span class="row"><i>${icon(profile?.avatar || "user")}</i><span>
+      <b>${escapeHtml(car.user.displayName)}</b><small>${escapeHtml(s.plateNumber)} · ${escapeHtml(s.vehicleModel)}</small>
+    </span></span><span>个人资料 ${icon("arrow")}</span></button>
     <div class="wallet stack">
       <div class="between"><div class="row">${icon("wallet")}钱包余额</div>${button("transactions","收支流水 ›")}</div>
       <strong>${money(wallet.balance)}</strong>
       <div class="row">${[50,100,200].map(n => button("topup","充 ¥" + n,n)).join("")}</div>
     </div>
-    ${button("settings", `<b>设置中心</b><span>${s.autoStopOnTargetSoc ? s.targetSoc + "% 停充" : "手动停充"} · ${s.defaultPayMode === "wallet" ? "钱包" : "单次预付"} ›</span>`, "", "card between")}
-    <h3>充电账单</h3>
-    ${bills.map(o => button("receipt", `<div><b>${o.stationName}</b><small>${o.endedAt} · ${o.kwh} 度</small></div><b>${money(o.actualAmount)} ›</b>`,o.orderId,"card between")).join("") || empty("暂无已结算账单")}
+    <section class="card month-card">
+      <button data-do="report" class="month-link">
+        <b>${icon("energy")}充电统计与账单 ${icon("arrow")}</b>
+        <span class="month-stats"><span>本月电量（度）<b>${month.kwh.toFixed(2)}</b></span>
+        <span>本月实付<b>${money(month.paid)}</b></span><span>充电次数<b>${month.bills.length}</b></span></span>
+      </button>
+      <button class="annual-link" data-do="report" data-value="year">年度报告 ${icon("arrow")}</button>
+    </section>
+    <button data-do="settings" class="card between"><b>${icon("settings")} 设置中心</b><span>车辆、支付与安全 ›</span></button>
+    <div class="between"><h3>最近账单</h3>${button("report","全部账单","all","text-link")}</div>
+    ${bills.map(billButton).join("") || '<small>订单结算后，可在这里查看明细并评价场站。</small>'}
+    ${button("account","切换账号 / 退出","","text-link")}
     </div>`;
   paint($("#mine"), html);
+  if (car.dialog === "report") renderReport();
+  if (car.dialog === "receipt") {
+    const area = $("#bill-review");
+    const bill = orders.find(o => o.orderId === area.dataset.id);
+    if (bill) paint(area,billReview(bill));
+  }
+}
+function profileSheet() {
+  const p = car.data.profile;
+  if (!p) return toast(car,"请重启新版演示服务后编辑资料");
+  const phone = car.user.username.replace(/^(\d{3})\d{4}(\d{4})$/,"$1****$2");
+  sheet(car,"profile","个人资料",`<form data-form="profile" class="stack preferences">
+    <fieldset class="avatars"><legend>选择头像</legend>
+      ${Object.entries({user:"车主",bolt:"闪电",battery:"电池",plug:"充电枪"}).map(([key,name]) =>
+        `<label><input type="radio" name="avatar" aria-label="${name}" value="${key}" ${key === p.avatar ? "checked" : ""}><i>${icon(key)}</i></label>`).join("")}
+    </fieldset>
+    <label>昵称<input name="displayName" required maxlength="16" value="${escapeHtml(p.displayName)}"></label>
+    ${line("登录手机号",escapeHtml(phone))}
+    <label>联系邮箱（选填）<input name="email" type="email" maxlength="120" value="${escapeHtml(p.email)}" placeholder="用于联系，不影响开票邮箱"></label>
+    <small>车牌、车型和电池容量可在「设置中心」修改。</small>
+    <button class="primary">${icon("check")}保存资料</button></form>`);
+}
+function billButton(o) {
+  return `<div class="card bill-row">
+    <button data-do="receipt" data-value="${o.orderId}" class="between bill-link">
+      <span><b>${o.stationName}</b><small>${o.endedAt.slice(0,16)} · ${o.kwh.toFixed(2)} 度</small></span>
+      <span><b>${money(o.actualAmount)} ›</b><small>${o.review ? "已评价" : ""}</small></span></button>
+    ${o.review ? "" : `<button class="rate-link" data-do="rate" data-value="${o.orderId}">去评价</button>`}
+    </div>`;
+}
+function openReport(period) {
+  const today = car.data.today || new Date().toLocaleDateString("sv-SE");
+  car.report = period === "all" ? "" : period === "year" ? today.slice(0,4) :
+    period === "resume" ? car.report : period || today.slice(0,7);
+  sheet(car,"report","充电统计与账单",'<div id="charge-report" class="stack"></div>');
+  renderReport();
+}
+function renderReport() {
+  const {orders,today} = car.data;
+  const period = car.report;
+  const month = period.length === 7, year = period.length === 4;
+  const r = chargingReport(orders,period);
+  const root = $("#charge-report");
+  const dates = new Set([period, (today || period).slice(0,period.length)]);
+  if (period) for (const o of orders) {
+    if (o.status === "completed") dates.add(o.endedAt.slice(0,period.length));
+  }
+  const tabs = [["月度账单",month,year && r.groups.length ? r.groups[0].key : ""],
+    ["年度报告",year,month ? period.slice(0,4) : "year"],["全部历史",!period,"all"]];
+  const peak = Math.max(1,...r.groups.map(g => g.units));
+  const rows = r.groups.map(g => {
+    const label = month ? g.key.slice(5) : g.key;
+    const content = `<span>${label}</span><i><i style="width:${g.units/peak*100}%"></i></i>
+      <b>${(g.units/100).toFixed(2)} 度</b><span>${money(g.cents/100)}</span>`;
+    return month ? `<div class="usage-row">${content}</div>` :
+      `<button class="usage-row" data-do="report" data-value="${g.key}">${content}</button>`;
+  }).join("");
+  paint(root,`<div class="segment report-nav">${tabs.map(([name,active,value]) =>
+    `<button data-do="report" data-value="${active ? "resume" : value}" class="${active ? "on" : ""}" aria-pressed="${active}">${name}</button>`).join("")}</div>
+    ${period ? `<select aria-label="选择${month ? "月份" : "年份"}" id="period-picker">
+      ${[...dates].sort().reverse().map(k => `<option value="${k}" ${k===period ? "selected" : ""}>${k.replace("-"," 年 ")} ${month ? "月" : "年"}</option>`).join("")}</select>` : ""}
+    <section class="usage-summary"><div class="between">实付金额<b>${money(r.paid)}</b></div>
+      ${line("充电电量",r.kwh.toFixed(2)+" 度")}${line("充电次数",r.bills.length+" 次")}
+      <div class="between expense"><span>电费 ${money(r.electricity)}</span><span>服务费 ${money(r.service)}</span></div></section>
+    <small>按结算时间统计，不含充值、未结算订单和已退金额。</small>
+    ${r.bills.length ? `<div class="stack usage-details">
+      ${line("平均每次充电",r.average.toFixed(2)+" 度")}
+      ${line("常去场站",r.favorite[0]+" · "+r.favorite[1]+" 次")}</div>
+      <div class="between"><h4>${month?"每日":"每月"}用电与实付</h4>${month ? "" : "<small>点击月份查看账单</small>"}</div>
+      <div>${rows}</div><div class="between"><h4>订单明细</h4>${button("exportBill","导出账单","","text-link")}</div>
+      ${r.bills.map(billButton).join("")}` : empty("本期暂无已结算的充电订单") + button("find","去找桩")}
+    `);
+  if (period) $("#period-picker").onchange = e => openReport(e.target.value);
+}
+function exportBill() {
+  const {bills} = chargingReport(car.data.orders,car.report);
+  const rows = [["结算时间","场站","枪口","电量（度）","电费（元）","服务费（元）","实付（元）","退差（元）","订单号"],
+    ...bills.map(o => [o.endedAt,o.stationName,o.gunLabel,o.kwh,o.elecFee,o.serviceFee,o.actualAmount,o.refundAmount,o.orderId])];
+  const csv = rows.map(row => row.map(v => '"' + String(v).replaceAll('"','""') + '"').join(",")).join("\r\n");
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob(["\uFEFF",csv],{type:"text/csv;charset=utf-8"}));
+  link.download = "穗开充电账单-" + (car.report || "全部历史") + ".csv";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href),10000);
 }
 function renderActive(o, q) {
   const area = $("#active");
@@ -684,7 +1020,12 @@ function renderActive(o, q) {
     ${line(o.payMode === "wallet" ? "钱包冻结" : "单次预付", money(o.prepayAmount))}
     ${line("预计退差", money(o.prepayAmount - o.currentAmount))}`;
 }
+function billReview(o) {
+  return o.review ? '<h4>我的评价</h4>'+reviewCard(o.review) : button("rate","评价场站",o.orderId);
+}
 function receipt(o) {
+  const fromReport = car.dialog === "report" || (["rate","reviews"].includes(car.dialog) && car.receiptFromReport);
+  car.receiptFromReport = fromReport;
   sheet(car, "receipt", "结算与退差凭证", `<div class="stack bill">
     <strong>${money(o.actualAmount)}</strong>
     ${line(o.stationName, o.gunLabel)}
@@ -693,7 +1034,9 @@ function receipt(o) {
     ${line("服务费 · " + money(o.servicePrice) + "/度", money(o.serviceFee))}
     ${line(o.payMode === "wallet" ? "钱包冻结" : "单次预付", money(o.prepayAmount))}
     <div class="notice">${line(o.payMode === "wallet" ? "退回钱包" : "原路退回", money(o.refundAmount))}</div>
-    <small>订单 ${o.orderId}</small>${button("close","完成","","primary")}</div>`);
+    <small>订单 ${o.orderId}</small>
+    <div class="stack" id="bill-review" data-id="${o.orderId}">${billReview(o)}</div>
+    ${button("close","完成","","primary")}</div>`,fromReport ? goBack("report","resume") : "");
 }
 function transactions() {
   sheet(car, "transactions", "钱包收支", car.data.wallet.transactions.map(t =>
@@ -730,7 +1073,7 @@ function settings() {
       <label>地图默认图层<select name="defaultMapStyle">
         <option value="standard">标准日间</option><option value="muted" ${s.defaultMapStyle === "muted" ? "selected" : ""}>柔和专注</option>
       </select></label>
-      ${button("clear","清除本地缓存")}${line("关于穗充网联","v3.0")}
+      ${button("clear","清除本地缓存")}${line("关于穗开充电","v3.3")}
     </section>
     <button class="primary">${icon("check")}保存设置</button></form>
     <div id="security" hidden></div>`);
@@ -745,22 +1088,32 @@ function security(html) {
   area.innerHTML = back ? "" : `<div class="stack">${button("back","返回设置")}${html}</div>`;
   $(".sheet",car.root).scrollTop = back ? car.settingsScroll : 0;
 }
-function devices(id) {
-  exclusive(car,async current => {
-    const token = car.token;
+function passwordForm() {
+  return `<form class="stack" data-form="password">
+    <label>旧密码<input type="password" name="oldPassword" autocomplete="current-password" required></label>
+    <label>新密码<input type="password" name="newPassword" autocomplete="new-password" placeholder="6 至 32 位" required></label>
+    <button class="primary">${icon("check")}确认修改</button></form>`;
+}
+function devices(p, id) {
+  exclusive(p,async current => {
+    const token = p.token;
     if (id) await api("/api/auth/sessions/"+id+"/revoke",token,{});
     const {sessions} = await api("/api/auth/sessions",token);
-    if (!current() || token !== car.token) return;
-    security("<h3>登录设备管理</h3>" + sessions.map(s =>
+    if (!current() || token !== p.token) return;
+    const list = sessions.map(s =>
       `<div class="item between"><div><b>${escapeHtml(s.device)}</b><small>${s.location} · ${s.loginAt}</small></div>
-        ${s.current ? tag("当前设备") : button("revoke","下线",s.sessionId,"danger")}</div>`).join(""));
-    if (id) toast(car,"已下线设备");
+        ${s.current ? tag("当前设备") : button("revoke","下线",s.sessionId,"danger")}</div>`).join("");
+    if (p === car) security("<h3>登录设备管理</h3>" + list);
+    else enterpriseSubpage("登录设备管理", list);
+    if (id) toast(p,"已下线设备");
   });
 }
 
 function overview(d) {
   const {metrics:m,stations} = d;
+  const ops = d.roleView === "ops";
   const filters = {all:"全部", ...healthLabels};
+  if (ops) delete filters.overload;
   const counts = {all:m.stationCount,fault:m.faultStationCount,overload:m.overloadStationCount};
   paint($("#health-filters"),Object.entries(filters).map(([key,name]) =>
     button("health",name+" "+(counts[key] ?? stations.filter(s => s.healthStatus === key).length),
@@ -769,10 +1122,10 @@ function overview(d) {
   const order = Object.keys(healthLabels);
   const alerts = visible.filter(s => s.healthStatus !== "normal").sort((a,b) =>
     order.indexOf(a.healthStatus) - order.indexOf(b.healthStatus) ||
-    b.faultGuns - a.faultGuns || b.loadPercent - a.loadPercent);
+    b.faultGuns - a.faultGuns || (ops ? b.queueCount - a.queueCount : b.loadPercent - a.loadPercent));
   paint($("#alarms"), '<h3>异常站点清单 <span>' + alerts.length + '</span></h3>' +
     (alerts.map(s => `<button class="alarm ${s.healthStatus}" data-do="select" data-value="${s.id}">
-      ${icon(s.faultGuns ? "alert" : "bolt")}<span>${shortName(s.id)}<small>${s.district} · ${kw(s.totalLivePowerKw)}</small></span>
+      ${icon(s.faultGuns ? "alert" : "bolt")}<span>${shortName(s.id)}<small>${s.district} · ${ops ? "待办 "+s.openWorkOrderCount+" 单" : kw(s.totalLivePowerKw)}</small></span>
       <b>${s.faultGuns ? "故障 "+s.faultGuns+" 枪" : s.healthStatus === "queuing" ? "排队 "+s.queueCount+" 车" : "高负载 "+s.loadPercent+"%"}</b>
     </button>`).join("") || empty("暂无异常站点")));
   ent.map.update(visible);
@@ -799,22 +1152,33 @@ function renderEnterprise() {
   }
   const {roleView: role, metrics: m} = d;
   const ops = role === "ops", hq = role === "hq_admin";
+  const reviews = $("#managed-reviews");
+  if (reviews && !ops) {
+    const s = d.stations.find(s => s.id === reviews.dataset.id);
+    refreshReviewList(reviews,s?.management?.reviewVersion);
+  }
   paint($("#desk-head"), `<div class="row wrap">${tag(badges[role], ops ? "gold" : hq ? "blue" : "")}
     <h2>${ent.user.orgName}</h2></div><div class="row"><small>${ent.user.displayName}</small>
-    <button data-do="refresh" aria-label="刷新" title="刷新">${icon("refresh")}刷新</button>${button("logout","退出切换")}</div>`);
-  paint($("#kpis"), metric("实时总功率", kw(m.totalLivePowerKw), "额定 " + m.ratedCapacityKw + " kW", "live") +
+    <button data-do="refresh" aria-label="刷新" title="刷新">${icon("refresh")}刷新</button>${button("settings","设置")}</div>`);
+  paint($("#kpis"), ops ?
+    metric("巡检范围",m.stationCount+" 站",m.totalGuns+" 把充电枪","live") +
+    metric("在充枪口",m.chargingGuns,"空闲 "+m.idleGuns+" 枪") +
+    metric("故障枪口",m.faultGuns,"涉及 "+m.faultStationCount+" 座场站") +
+    metric("待办工单",m.openWorkOrderCount,"待接单与检修中") :
+    metric("实时总功率", kw(m.totalLivePowerKw), "额定 " + m.ratedCapacityKw + " kW", "live") +
     metric("负载率", m.loadPercent.toFixed(1) + "%", `<i class="ring" style="--load:${m.loadPercent}%"></i>在充 ${m.chargingGuns} 枪`) +
     metric(`${m.stationCount} 站 · ${m.totalGuns} 枪`, "空闲 " + m.idleGuns, `排队 ${m.totalQueuingCars} 车 · 故障 ${m.faultGuns} 枪`) +
-    (ops ? metric("待办工单",m.openWorkOrderCount,"巡检运维") :
-      metric(hq ? "累计实收" : "可提现余额", money(hq ? m.escrowTotalAmount : m.merchantAvailableBalance), `已清分 ${m.orderCount} 笔`)));
-  const tabs = [["map","全网地图"],["stations","场站管理"],["power","实时功率"],["jobs",`维修工单 · ${m.openWorkOrderCount}`]];
+    metric(hq ? "累计实收" : "可提现余额", money(hq ? m.escrowTotalAmount : m.merchantAvailableBalance), `已清分 ${m.orderCount} 笔`));
+  const tabs = [["map",role === "merchant" ? "场站地图" : "全网地图"],["stations","场站管理"]];
+  if (!ops) tabs.push(["power","实时功率"],["energy","电量与电费"]);
+  tabs.push(["jobs",`维修工单 · ${m.openWorkOrderCount}`]);
   if (!ops) tabs.push(["ledger","清分与提现"]);
   paint($("#tabs"), tabs.map(([id,name]) => button("tab",name,id,ent.tab === id ? "on" : "")).join(""));
   if (ent.tab === "map") return overview(d);
   const area = $("#content");
   const scrolls = $$(".table-wrap",area).map(el => el.scrollLeft);
-  const pages = {stations: stationCards, power: powerPage, jobs: jobsPage};
-  if (!ops) pages.ledger = ledgerPage;
+  const pages = {stations: stationCards, jobs: jobsPage};
+  if (!ops) Object.assign(pages, {power: powerPage, energy: energyPage, ledger: ledgerPage});
   const sid = ent.focusStation;
   const scoped = sid ? {...d, stations:d.stations.filter(s => s.id === sid),
     workOrders:d.workOrders.filter(j => j.stationId === sid && j.status !== "resolved")} : d;
@@ -827,17 +1191,19 @@ function stationCards({stations, roleView}) {
   return stations.map(s => `<article class="card stack">
     <div class="between wrap"><h3>${s.name}</h3>
       ${roleView === "ops" ? tag(s.district, "blue") :
-        `<div class="row"><b>${money(s.totalPrice)}/度</b>
+        `<div class="row wrap">${priceSummary(s)}
         <small>实收 ${money(s.revenue)}</small>${button("price","调价",s.id)}</div>`}
     </div>
+    ${roleView !== "ops" && s.management ? managementRow(s) : ""}
     <div class="row wrap stats">
-      ${tag(kw(s.totalLivePowerKw), "blue")}<span>闲 ${s.freeTotalGuns} / ${s.totalGuns}</span>
+      ${roleView === "ops" ? "" : tag(kw(s.totalLivePowerKw), "blue")}<span>闲 ${s.freeTotalGuns} / ${s.totalGuns}</span>
       <span>在充 ${s.chargingGuns}</span><span>排队 ${s.queueCount}</span><span>故障 ${s.faultGuns}</span>
       <small>${roleView === "ops" ? s.address : s.merchantName}</small>
     </div>
-    <div class="guns">${s.guns.map(g => `<div class="gun ${g.status}" title="${g.label} · ${g.gunCode} · ${g.powerKw} kW">
-      <span>${g.label.slice(0,2)} ${g.type === "fast" ? "快" : "慢"} · ${statusName[g.status]}</span>
-      ${g.status === "charging" ? `<b>${Math.round(g.currentSoc)}%</b>` :
+    <div class="guns">${s.guns.map(g => `<div class="gun ${g.status}" title="${g.label} · ${g.gunCode}${roleView === "ops" ? "" : " · 额定 "+g.powerKw+" kW"}">
+      <span>${g.label.slice(0,2)} ${g.type === "fast" ? "快" : "慢"} · ${statusName[g.status]}
+        ${g.status === "charging" ? `<small>SOC ${Math.round(g.currentSoc)}%</small>` : ""}</span>
+      ${g.status === "charging" ? (roleView === "ops" ? "" : button("stopGun","停枪",g.gunId,"danger")) :
         g.status === "fault" ? button("unlock","恢复",g.gunId) : button("lock","锁枪",g.gunId)}
     </div>`).join("")}</div></article>`).join("");
 }
@@ -847,10 +1213,64 @@ function powerPage({stations}) {
       <div><i style="width:${s.loadPercent}%"></i></div>
       <strong>${kw(s.totalLivePowerKw)}</strong><b>${s.loadPercent.toFixed(1)}%</b></div>`).join("")}</article>` +
     stations.map(s => `<article class="card stack readings"><div class="between wrap"><h3>${s.name}</h3>${tag(kw(s.totalLivePowerKw))}</div>
-    ${table(["枪口","状态","实时功率","电压","电流","车辆 SOC"],s.guns.map(g =>
-      [g.label,stateTag(g),`<b class="mint">${kw(g.livePowerKw)}</b>`,g.voltageV.toFixed(1)+" V",
+    ${table(["枪口","状态与操作","实时功率","电压","电流","车辆 SOC"],s.guns.map(g =>
+      [g.label,g.status === "charging" ? button("stopGun","停枪",g.gunId,"danger") : stateTag(g),`<b class="mint">${kw(g.livePowerKw)}</b>`,g.voltageV.toFixed(1)+" V",
         g.currentA.toFixed(1)+" A",g.currentSoc === null ? "—" : g.currentSoc + "%"]))}</article>`).join("");
 }
+function energyPage({energy: report, stations}) {
+  if (!report) return empty("正在读取电量与电费…");
+  const {period, date, stationId, totals, breakdown} = report;
+  const periods = {history:"全部历史", month:"按月", day:"按日"};
+  const unit = {history:"月份", month:"日期", day:"时段"}[period];
+  const picker = period === "history" ? "" :
+    `<input aria-label="选择${period === "month" ? "月份" : "日期"}" type="${period === "month" ? "month" : "date"}" data-energy="date" value="${date}" required>`;
+  const values = r => [r.orderCount, r.kwh.toFixed(2), money(r.elecFee)];
+  const headers = ["结算笔数","用电量（度）","电费成本（元）"];
+  const peak = Math.max(1, ...breakdown.map(r => r.kwh));
+  return `<article class="card stack energy-report">
+    <div class="between wrap">
+      <h3>电量与电费</h3>
+      <nav aria-label="统计周期" class="periods">${Object.entries(periods).map(([key,label]) =>
+        button("period",label,key,period === key ? "on" : "")).join("")}</nav>
+    </div>
+    <div class="energy-filter row wrap">
+      <select data-energy="stationId" aria-label="统计场站">
+        <option value="">全部授权场站（${stations.length} 站）</option>
+        ${stations.map(s => `<option value="${s.id}" ${s.id === stationId ? "selected" : ""}>${s.name}</option>`).join("")}
+      </select>${picker}
+    </div>
+    <div class="totals">${metric("用电量（度）",totals.kwh.toFixed(2),"1 度 = 1 kWh","live")}
+      ${metric("电费成本（元）",money(totals.elecFee),"不含服务费")}
+      ${metric("已结算订单",totals.orderCount+" 笔",date || "全部历史")}</div>
+    <small>按结算时间汇总订单电量与电费归集，未结算订单不计入。</small>
+  </article>
+  <article class="card stack energy-report">
+    <div class="between wrap"><h3>${unit}明细</h3>
+      ${period === "day" ? tag(date,"blue") : "<small>选择"+unit+"查看"+(period === "history" ? "每日" : "分时")+"明细</small>"}</div>
+    ${breakdown.length ? table([unit, ...headers], breakdown.map(r => [
+      period === "day" ? r.key.slice(-2)+":00" : button("drill",r.key,r.key),
+      r.orderCount, `<span class="energy-bar" style="--usage:${r.kwh/peak*100}%">${r.kwh.toFixed(2)}</span>`,money(r.elecFee)
+    ])) : empty("所选范围暂无已结算订单")}
+  </article>
+  ${stationId ? "" : `<article class="card stack energy-report"><h3>分站明细</h3>
+    ${table(["场站", ...headers],report.stations.map(r => [r.stationName,...values(r)]))}</article>`}`;
+}
+function showEnergy(query) {
+  if (!ent.data || ent.data.roleView === "ops") return;
+  ent.energyQuery = query;
+  ent.tab = "energy";
+  ent.focusStation = null;
+  delete ent.data.energy;
+  renderEnterprise();
+  $("#content").scrollTop = 0;
+  readPortal(ent, true);
+}
+$("#content").addEventListener("change", e => {
+  const key = e.target.dataset.energy;
+  if (!key || !ent.data?.energy) return;
+  const {period,stationId,date} = ent.data.energy;
+  showEnergy({period, stationId, date, [key]: e.target.value});
+});
 function jobsPage({workOrders,roleView}) {
   return workOrders.map(j => `<article class="card stack">
     <div class="between wrap"><h3>${j.stationName} · ${j.gunLabel}</h3>
@@ -888,13 +1308,10 @@ const enterprise = "/api/enterprise";
 function customerAction(action, value) {
   switch (action) {
     case "mine": case "active": case "find": return customerTab(action);
-    case "password": return security(`<h3>修改密码</h3><form class="stack" data-form="password">
-      <label>旧密码<input type="password" name="oldPassword" autocomplete="current-password" required></label>
-      <label>新密码<input type="password" name="newPassword" autocomplete="new-password" placeholder="6 至 32 位" required></label>
-      <button class="primary">${icon("check")}确认修改</button></form>`);
+    case "password": return security("<h3>修改密码</h3>" + passwordForm());
     case "back": return security();
-    case "devices": return devices();
-    case "revoke": return devices(value);
+    case "devices": return devices(car);
+    case "revoke": return devices(car, value);
     case "clear":
       clearTimeout(debounce);
       stations = car.visible = [];
@@ -907,6 +1324,17 @@ function customerAction(action, value) {
     case "account": return account();
     case "loginGun": return account(value);
     case "station": return stationSheet(value);
+    case "tariff":
+      car.tariffType = value;
+      return stationSheet(car.stationId, true);
+    case "guide": return stationGuide(value);
+    case "photo": return stationGuide(car.stationId, Number(value));
+    case "reviews": return stationReviews(value);
+    case "refreshReviews": return refreshReviewList($("#reviews"));
+    case "rate": return rateOrder(car.data.orders.find(o => o.orderId === value));
+    case "profile": return profileSheet();
+    case "report": return openReport(value);
+    case "exportBill": return exportBill();
     case "scan": return scanner();
     case "identify": return identify(value);
     case "fault":
@@ -924,10 +1352,78 @@ function customerAction(action, value) {
       return submit(car,"/api/customer/wallet/topup",{amount:Number(value)}, () => toast(car,"已充值 ¥" + value));
   }
 }
+function enterpriseSettings() {
+  const {user, data} = ent;
+  const scope = user.role === "merchant" ? "名下场站" : "全网场站";
+  sheet(ent, "settings", "企业设置", `<div class="stack account-settings">
+    <section class="stack">
+      <div class="between"><h3>${escapeHtml(user.displayName)}</h3>${tag(badges[user.role])}</div>
+      ${line("账号",escapeHtml(user.username))}
+      ${line("所属单位",escapeHtml(user.orgName))}
+      ${line("管理范围",scope+" · "+data.metrics.stationCount+" 站")}
+    </section>
+    <h4>账号与安全</h4>
+    ${button("switchAccount","切换账号","","primary")}
+    ${button("password","修改密码") + button("devices","登录设备管理")}
+    <h4>通用</h4>
+    ${button("clear","重置地图与筛选")}
+    ${line("关于穗开充电","企业端 V3")}
+    ${button("logout","退出登录","","danger")}
+  </div>`);
+}
+function enterpriseSubpage(title, html) {
+  sheet(ent, "security", title, `<div class="stack">${button("settings","返回设置")}${html}</div>`);
+}
 function enterpriseAction(action, value) {
   const d = ent.data;
   if (!d) return;
   switch (action) {
+    case "editGuide": return editGuide(value);
+    case "removePhoto": return removeGuidePhoto(value);
+    case "manageReviews": return manageReviews(value);
+    case "refreshReviews": return refreshReviewList($("#managed-reviews"));
+    case "reviewFilter": return renderManagedReviews($("#managed-reviews"),value);
+    case "reply": return replyToReview(value);
+    case "settings": return enterpriseSettings();
+    case "switchAccount":
+      return enterpriseSubpage("切换账号", `<small>当前账号 · ${escapeHtml(ent.user.username)}</small>
+        <div class="stack account-list">${shortcuts(ent)}</div>
+        <div class="divider">使用已修改的密码登录</div>
+        <form data-form="login" class="stack">
+          <input name="username" aria-label="企业账号" placeholder="企业账号" autocomplete="username" required>
+          <input name="password" type="password" aria-label="企业密码" placeholder="密码" autocomplete="current-password" required>
+          <button class="primary">${icon("switchAccount")}登录并切换</button>
+        </form>`);
+    case "password": return enterpriseSubpage("修改密码", passwordForm());
+    case "devices": return devices(ent);
+    case "revoke": return devices(ent, value);
+    case "clear":
+      ent.filter = "all";
+      ent.focusStation = null;
+      ent.energyQuery = {period:"history"};
+      ent.tab = "map";
+      ent.map.clearCache();
+      close(ent);
+      renderEnterprise();
+      return toast(ent,"已恢复默认地图与筛选");
+    case "period":
+      return showEnergy({period:value, stationId:ent.energyQuery.stationId || ""});
+    case "drill":
+      return showEnergy({period:value.length === 7 ? "month" : "day", date:value, stationId:ent.energyQuery.stationId || ""});
+    case "stopGun": {
+      if (d.roleView === "ops") return;
+      const station = d.stations.find(s => s.guns.some(g => g.gunId === value));
+      const gun = station?.guns.find(g => g.gunId === value);
+      if (!gun?.chargeSessionId) return toast(ent,"枪口已不在充电，请刷新确认");
+      sheet(ent,"stopGun","确认停枪", `<form class="stack" data-form="stopGun" data-id="${value}">
+        <h3>${station.name}</h3>${line(gun.label,gun.gunCode)}
+        <input type="hidden" name="expectedSessionId" value="${gun.chargeSessionId}">
+        <div class="notice">${gun.hasOrder ? "将结束当前充电订单，按实际电量结算并退回预付差额。" :
+          "这是预置模拟车辆。停枪将释放枪口，不产生订单或费用。"}</div>
+        <div class="between">${button("close","取消")}<button class="danger">${icon("stopGun")}确认停枪</button></div>
+      </form>`);
+      return;
+    }
     case "refresh": return exclusive(ent, () => Promise.all([loadStations(), readPortal(ent,true)]));
     case "health":
       ent.filter = value;
@@ -942,20 +1438,13 @@ function enterpriseAction(action, value) {
       break;
     case "tab":
       ent.focusStation = null;
-      if (value === "ledger" && d.roleView === "ops") return;
+      if (d.roleView === "ops" && !["map","stations","jobs"].includes(value)) return;
+      if (value === "energy") return showEnergy(ent.energyQuery || {period:"history"});
       ent.tab = value;
       renderEnterprise();
       $("#content").scrollTop = 0;
       break;
-    case "price": {
-      const s = d.stations.find(st => st.id === value);
-      sheet(ent,"price","场站调价", `<form class="stack" data-form="price" data-id="${s.id}">
-        <b>${s.name}</b>
-        <label>电费 / 度<input type="number" name="elecPrice" min=".01" max="10" step=".01" value="${s.elecPrice}" required></label>
-        <label>服务费 / 度<input type="number" name="servicePrice" min=".01" max="10" step=".01" value="${s.servicePrice}" required></label>
-        <button class="primary">${icon("check")}保存调价</button></form>`);
-      break;
-    }
+    case "price": return editPrice(value);
     case "lock": case "resolve": {
       const lock = action === "lock";
       const item = lock ? d.stations.flatMap(s => s.guns).find(g => g.gunId === value) :
@@ -984,6 +1473,18 @@ function handleForm(p, form) {
   switch (form.dataset.form) {
     case "login": return login(p, fields.username.trim(), fields.password);
     case "code": return identify(fields.code);
+    case "profile":
+      return submit(car,"/api/customer/profile",fields,() => toast(car,"个人资料已保存"));
+    case "editGuide": return saveGuide(form);
+    case "reply": return submitReply(form);
+    case "rate": {
+      const order = car.data.orders.find(o => o.orderId === id);
+      return submit(car,`/api/orders/${id}/review`,{rating:Number(fields.rating),comment:fields.comment},() => {
+        toast(car,"已匿名发布评价");
+        const back = {receipt:goBack("receipt",id),report:goBack("report","resume"),mine:""};
+        stationReviews(order.stationId,back[form.dataset.origin]);
+      });
+    }
     case "start":
       fields.expectedTotalPrice = Number(fields.expectedTotalPrice);
       fields.expectedElecPrice = Number(fields.expectedElecPrice);
@@ -994,21 +1495,24 @@ function handleForm(p, form) {
       }
       return submit(car,"/api/orders/start", fields, () => customerTab("active"));
     case "password":
-      return exclusive(car,async current => {
-        await api("/api/auth/password",car.token,fields);
+      return exclusive(p,async current => {
+        await api("/api/auth/password",p.token,fields);
         if (current()) {
-          security();
-          toast(car,"密码已修改");
+          if (p === ent) enterpriseSettings();
+          else security();
+          toast(p,"密码已修改");
         }
       });
+    case "stopGun":
+      return submit(ent,`${enterprise}/guns/${id}/stop`,fields, result => toast(ent,
+        result.orderId ? `已停枪 · ${result.kwh.toFixed(2)} 度 · 已退差 ${money(result.refundAmount)}` : "已停枪，模拟枪口已释放"));
     case "settings":
       for (const key of ["targetSoc","batteryCapacityKwh"]) fields[key] = Number(fields[key]);
       for (const box of $$("input[type=checkbox]",form)) fields[box.name] = box.checked;
       return submit(car,"/api/customer/settings", fields, () => toast(car,"已保存设置"));
     case "fault": return submit(car,"/api/customer/report-fault",
       {reason:fields.reason, stationId:car.stationId, gunId:id}, () => toast(car,"报修已提交"));
-    case "price": return submit(ent,`${enterprise}/stations/${id}/price`,
-      {elecPrice:Number(fields.elecPrice),servicePrice:Number(fields.servicePrice)});
+    case "price": return savePrice(form,fields);
     case "lock": return submit(ent,`${enterprise}/guns/${id}/status`,{status:"fault",reason:fields.note});
     case "resolve": return submit(ent,`${enterprise}/work-orders/${id}/action`,{action:"resolve",note:fields.note});
     case "withdraw": return submit(ent,enterprise + "/withdrawals",{amount:Number(fields.amount)}, () => toast(ent,"已提交申请"));

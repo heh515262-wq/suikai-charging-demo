@@ -1,4 +1,4 @@
-"""广州公共充电与清分平台 Demo。运行 python -X utf8 server.py。"""
+"""穗开充电 · 广州公共充电与清分平台 Demo。运行 python -X utf8 server.py。"""
 
 import argparse
 import json
@@ -27,13 +27,20 @@ ERRORS = {400: "BAD_REQUEST", 401: "UNAUTHORIZED", 403: "FORBIDDEN",
 def route(state, method, path, query, authorization, body):
     if not re.fullmatch(r"/api/orders/[^/]+/stop", path):
         state.advance_all()
+    scheme, _, token = authorization.partition(" ")
+    session = state.sessions.get(token)
+    reviews = re.fullmatch(r"/api/stations/([^/]+)/reviews", path)
+    if (path in ("/api/scan", "/api/stations") or reviews) and session:
+        require_role(session["user"], "customer")
+    if method == "GET" and reviews:
+        return state.station_reviews(reviews[1])
     if method == "GET" and path == "/api/scan":
         return state.scan(query.get("code", [""])[0].strip())
     if method == "GET" and path == "/api/stations":
         mode = query.get("filter", ["all"])[0]
         if mode not in ("all", "no_queue", "low_price", "free_parking"):
             raise ApiError(400, "未知的筛选条件")
-        return public_stations(state.stations.values(), mode, query.get("keyword", [""])[0].strip())
+        return public_stations(state, mode, query.get("keyword", [""])[0].strip())
     if method == "POST" and path == "/api/auth/login":
         return state.login(body)
 
@@ -45,8 +52,6 @@ def route(state, method, path, query, authorization, body):
     is_reset = path == "/api/demo/reset"
     if not (enterprise or customer or authed_common or is_reset):
         raise ApiError(404, "接口不存在")
-    scheme, _, token = authorization.partition(" ")
-    session = state.sessions.get(token)
     if scheme.lower() != "bearer" or not session:
         raise ApiError(401, "请先登录或重新登录")
     user = session["user"]
@@ -57,6 +62,16 @@ def route(state, method, path, query, authorization, body):
     if customer:
         require_role(user, "customer")
 
+    if enterprise:
+        station_path = re.fullmatch(r"/api/enterprise/stations/([^/]+)/(guide|reviews)", path)
+        if station_path and station_path[2] == "guide" and method in ("GET", "POST"):
+            return state.station_guide(user, station_path[1], body if method == "POST" else None)
+        if station_path and station_path[2] == "reviews" and method == "GET":
+            return state.station_reviews(station_path[1], user)
+        reply = re.fullmatch(r"/api/enterprise/stations/([^/]+)/reviews/([^/]+)/reply", path)
+        if reply and method == "POST":
+            return state.reply_review(user, reply[1], reply[2], body)
+
     if method == "GET":
         if path == "/api/auth/me":
             return {"user": user}
@@ -66,6 +81,8 @@ def route(state, method, path, query, authorization, body):
             return state.customer_state(user["id"])
         if path == "/api/enterprise/dashboard":
             return dashboard(state, user)
+        if path == "/api/enterprise/energy":
+            return state.energy(user, query)
     if method == "POST":
         if is_reset:
             return state.reset()
@@ -84,8 +101,13 @@ def route(state, method, path, query, authorization, body):
             return state.topup(user["id"], body)
         if path == "/api/customer/settings":
             return state.update_settings(user, body)
+        if path == "/api/customer/profile":
+            return state.update_profile(user, body)
         if path == "/api/customer/report-fault":
             return state.report_fault(body)
+        match = re.fullmatch(r"/api/orders/([^/]+)/review", path)
+        if match:
+            return state.rate_station(user["id"], match[1], body)
         match = re.fullmatch(r"/api/orders/([^/]+)/stop", path)
         if match:
             return state.stop(user["id"], match[1])
@@ -94,6 +116,7 @@ def route(state, method, path, query, authorization, body):
         for pattern, handler in (
             (r"stations/([^/]+)/price", state.change_price),
             (r"guns/([^/]+)/status", state.gun_status),
+            (r"guns/([^/]+)/stop", state.stop_gun),
             (r"work-orders/([^/]+)/action", state.act_on_job),
             (r"withdrawals/([^/]+)/review", state.review),
         ):
@@ -108,9 +131,12 @@ def encode(payload):
 
 
 class Handler(BaseHTTPRequestHandler):
+    server_version = "SuikaiCharging/3.3"
+
     def send_bytes(self, status, content, mime="application/json; charset=utf-8"):
         self.send_response(status)
         self.send_header("Content-Type", mime)
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(content)))
         self.end_headers()
@@ -158,6 +184,13 @@ class Handler(BaseHTTPRequestHandler):
         try:
             url = urlsplit(self.path)
             path = unquote(url.path)
+            if self.command in ("GET", "HEAD") and re.fullmatch(r"/api/station-photos/[a-f0-9]{32}\.jpg", path):
+                # 发布后的照片公开可读，按内存键读取，不使用上传的文件名。
+                with LOCK:
+                    photo = self.server.state.photos.get(path)
+                if photo is None:
+                    raise ApiError(404, "场站照片已更新或不存在")
+                return self.send_bytes(200, photo, "image/jpeg")
             if not path.startswith("/api/"):
                 if self.command not in ("GET", "HEAD"):
                     raise ApiError(404, "接口不存在")
@@ -189,7 +222,7 @@ def create_server(host: str = "127.0.0.1", port: int = 0):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="广州公共充电与清分平台 Demo")
+    parser = argparse.ArgumentParser(description="穗开充电 · 广州公共充电与清分平台 Demo")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
@@ -198,12 +231,12 @@ if __name__ == "__main__":
     except OSError:
         probe_host = "127.0.0.1" if args.host in ("0.0.0.0", "") else args.host
         try:
-            with urlopen(f"http://{probe_host}:{args.port}/api/scan?code=4401060101", timeout=1.5) as resp:
-                ok_v3 = resp.status == 200 and b'"healthStatus"' in resp.read()
+            with urlopen(f"http://{probe_host}:{args.port}/", timeout=1.5) as resp:
+                ok_v3 = resp.status == 200 and resp.headers.get("Server", "").startswith(Handler.server_version + " ")
         except Exception:
             ok_v3 = False
         if ok_v3:
-            print(f"新版 V3 演示服务已在运行中，请直接在浏览器访问 http://{probe_host}:{args.port}", flush=True)
+            print(f"穗开充电 V3 已在运行中，请直接在浏览器访问 http://{probe_host}:{args.port}", flush=True)
             raise SystemExit(0)
         print(
             f"端口 {args.port} 已被旧版演示窗口或其他程序占用！请先关闭旧的黑色命令行窗口后再重新双击启动。",
@@ -219,7 +252,7 @@ if __name__ == "__main__":
                     httpd.state.advance_all()
 
         threading.Thread(target=auto_meter_loop, daemon=True).start()
-        print(f"服务已启动 http://{args.host}:{httpd.server_port}", flush=True)
+        print(f"穗开充电服务已启动 http://{args.host}:{httpd.server_port}", flush=True)
         try:
             httpd.serve_forever()
         except KeyboardInterrupt:

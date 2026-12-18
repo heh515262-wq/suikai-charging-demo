@@ -1,5 +1,10 @@
 """固定账号和场站配置。可变的枪口、队列和价格由每次重置单独创建。"""
 
+from datetime import datetime
+from decimal import Decimal
+
+from .guide import GUANGZHOU
+
 MERCHANTS = {
     "m_tianhe": "广州天河智充运营有限公司",
     "m_south": "广州江南番禺新能源合作商",
@@ -14,7 +19,7 @@ def account(uid, role, name, org, plate=None, merchant=None, stations=()):
 ACCOUNTS = {
     "13800138821": ("123456", account("u_cust_1", "customer", "陈先生", "个人车主", "粤A·D88621")),
     "13900139902": ("123456", account("u_cust_2", "customer", "林女士", "个人车主", "粤A·F30928")),
-    "hq_admin": ("admin123", account("u_hq_1", "hq_admin", "林总控", "穗充网联平台总控中心",
+    "hq_admin": ("admin123", account("u_hq_1", "hq_admin", "林总控", "穗开充电平台总控中心",
                                     stations=["*"])),
     "gz_merchant": ("merch123", account("u_mch_1", "merchant", "周站主", MERCHANTS["m_tianhe"],
                                        merchant="m_tianhe", stations=["st_01", "st_02", "st_03", "st_08", "st_11"])),
@@ -81,23 +86,56 @@ FAULTS = {"st_03": "枪头锁扣异常", "st_07": "急停触发", "st_08": "绝�
           "st_09": "直流模块通信中断"}
 DISTRICT_CODES = {"天河区": "440106", "海珠区": "440105", "白云区": "440111", "番禺区": "440113",
                   "越秀区": "440104", "荔湾区": "440103", "黄埔区": "440112"}
-PERIODS = [
-    ("低谷", "00:00-08:00", 0.38),
-    ("平段", "08:00-10:00 / 12:00-14:00 / 19:00-24:00", 0.72),
-    ("高峰", "10:00-12:00 / 14:00-19:00", 1.05),
-    ("尖峰", "7-9月及≥35℃高温日 11:00-12:00 / 15:00-17:00", 1.31),
-]
+SLOW_FEES = {"st_01": 0.18, "st_04": 0.16, "st_05": 0.17, "st_07": 0.18,
+             "st_08": 0.22, "st_09": 0.19, "st_11": 0.15, "st_12": 0.20}
+POWER_KW = {"fast": 180, "slow": 7}
+PERIODS = {
+    "低谷": ((0, 8),),
+    "平段": ((8, 10), (12, 14), (19, 24)),
+    "高峰": ((10, 12), (14, 19)),
+    "尖峰": ((11, 12), (15, 17)),
+}
+BASE_RATES = {"低谷": 0.38, "平段": 0.72, "高峰": 1.05, "尖峰": 1.31}
 
 
-def tariff(label, elec, service):
+def guangzhou_now():
+    return datetime.now(GUANGZHOU)
+
+
+def time_range(start, end):
+    return f"{start:02}:00-{end:02}:00"
+
+
+def current_period():
+    now = guangzhou_now()
+    # 尖峰在夏季优先覆盖高峰的两个子窗口。
+    for label in reversed(PERIODS):
+        if label == "尖峰" and not 7 <= now.month <= 9:
+            continue
+        for start, end in PERIODS[label]:
+            if start <= now.hour < end:
+                return label, time_range(start, end)
+
+
+def tariff(station, charge_type, current):
+    rates = station["rates"]
+    service = rates[charge_type]
+    if service is None:
+        return None
+    label, span = current
     schedule = []
-    for period, span, base in PERIODS:
-        price = elec if label.startswith(period) else base
-        schedule.append(dict(period=period, timeRange=span, elecPrice=price,
-                             servicePrice=service, totalPrice=round(price + service, 2)))
-    return dict(periodLabel=label, elecPrice=elec, servicePrice=service,
-                totalPrice=round(elec + service, 2), priceSchedule=schedule,
-                nextLowPeriodTip=f"00:00-08:00 低谷电价 ¥{schedule[0]['totalPrice']:.2f}/度")
+    for period, windows in PERIODS.items():
+        times = " / ".join(time_range(*window) for window in windows)
+        if period == "尖峰":
+            times = "7-9月 " + times
+        elec = rates["electricity"][period]
+        total = float(Decimal(str(elec)) + Decimal(str(service)))
+        schedule.append(dict(period=period, timeRange=times, isCurrent=period == label,
+                             elecPrice=elec, servicePrice=service, totalPrice=total))
+    active = next(row for row in schedule if row["isCurrent"])
+    return dict(chargeType=charge_type, powerKw=POWER_KW[charge_type], periodLabel=label,
+                currentTimeRange=span, elecPrice=active["elecPrice"], servicePrice=service,
+                totalPrice=active["totalPrice"], priceSchedule=schedule)
 
 
 def make_stations():
@@ -107,18 +145,20 @@ def make_stations():
         guns = []
         for i, code in enumerate(fast + slow, 1):
             dc = i <= len(fast)
+            charge_type = "fast" if dc else "slow"
             status = {"I": "idle", "C": "charging", "F": "fault"}[code]
             reason = FAULTS[sid] if status == "fault" else None
             guns.append(dict(
                 gunId=f"{sid}_g{i:02}", gunCode=f"{DISTRICT_CODES[district]}{sid[-2:]}{i:02}",
-                label=f"{i:02}号{'直流' if dc else '交流'}A枪", type="fast" if dc else "slow",
-                powerKw=180 if dc else 7, status=status, faultReason=reason,
+                label=f"{i:02}号{'直流' if dc else '交流'}A枪", type=charge_type,
+                powerKw=POWER_KW[charge_type], status=status, faultReason=reason,
                 currentSoc=30 + i * 5 if status == "charging" else None,
             ))
         stations[sid] = dict(
             id=sid, name=name, merchantId=mid, merchantName=MERCHANTS[mid], district=district,
             address=f"广州市{district}{address}", distanceKm=distance, lat=lat, lng=lng,
             freeParking=parking, parkingRule=rule, guns=guns, queueVehicles=list(plates),
-            **tariff(period, elec, service),
+            rates=dict(electricity={**BASE_RATES, period.removesuffix("特惠"): elec},
+                       fast=service, slow=SLOW_FEES[sid] if slow else None, seedElecPrice=elec),
         )
     return stations

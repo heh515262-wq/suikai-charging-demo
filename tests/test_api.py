@@ -1,9 +1,11 @@
 """通过临时端口上的真实 HTTP 服务验证 API_CONTRACT.md。"""
 
+import base64
 import json
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from http.client import HTTPConnection
 from unittest.mock import patch
@@ -20,6 +22,8 @@ ROLES = {C1: "customer", C2: "customer", HQ: "hq_admin", NORTH: "merchant",
          SOUTH: "merchant", OPS: "ops"}
 ENT = "/api/enterprise"
 DASH = ENT + "/dashboard"
+ENERGY = ENT + "/energy"
+STOP_GUN = ENT + "/guns/{}/stop"
 WITHDRAW = ENT + "/withdrawals"
 STATE = "/api/customer/state"
 TOPUP = "/api/customer/wallet/topup"
@@ -28,6 +32,15 @@ QUEUE = "/api/queue"
 START = "/api/orders/start"
 FAULT = "/api/customer/report-fault"
 PRICE = ENT + "/stations/{}/price"
+GUIDE = ENT + "/stations/{}/guide"
+REVIEWS = ENT + "/stations/{}/reviews"
+# 浏览器画布编码的 1×1 JPEG
+PHOTO = ("data:image/jpeg;base64,"
+         "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCg"
+         "sOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQ"
+         "EBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAABAAEDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAA"
+         "AAAAAAAAn/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFAEBAAAAAAAAAAAAAAAAAAAAAP/EABQRAQAAAAAAAAAA"
+         "AAAAAAAAAAD/2gAMAwEAAhEDEQA/AJVAA//Z")
 GUN = ENT + "/guns/{}/status"
 JOB = ENT + "/work-orders/{}/action"
 REVIEW = WITHDRAW + "/{}/review"
@@ -50,6 +63,14 @@ class ApiTest(unittest.TestCase):
         cls.addClassCleanup(httpd.shutdown)
 
     def setUp(self):
+        noon = datetime(2026, 12, 18, 12, tzinfo=timezone(timedelta(hours=8)))
+        clock = patch("backend.seed.guangzhou_now", return_value=noon)
+        self.now = clock.start()
+        self.addCleanup(clock.stop)
+        for module in ("backend.guide", "backend.ledger"):
+            fixed = patch(module + ".datetime")
+            fixed.start().now.return_value = noon
+            self.addCleanup(fixed.stop)
         self.tokens = {}
         self.post("/api/demo/reset", HQ)
 
@@ -170,13 +191,13 @@ class ApiTest(unittest.TestCase):
         keys = ("totalFastGuns", "freeFastGuns", "totalSlowGuns", "freeSlowGuns",
                 "chargingGuns", "faultGuns", "queueCount", "totalPrice", "statusTag")
         self.assertEqual([tuple(s[k] for k in keys) for s in stations], [
-            (6, 4, 2, 2, 2, 0, 0, 1.10, "idle_ample"), (6, 0, 0, 0, 6, 0, 3, 1.40, "queuing"),
-            (4, 0, 0, 0, 3, 1, 2, 1.12, "queuing"), (8, 6, 4, 3, 3, 0, 0, 0.78, "idle_ample"),
+            (6, 4, 2, 2, 2, 0, 0, 1.10, "idle_ample"), (6, 0, 0, 0, 6, 0, 3, 1.17, "queuing"),
+            (4, 0, 0, 0, 3, 1, 2, 1.12, "queuing"), (8, 6, 4, 3, 3, 0, 0, 1.08, "idle_ample"),
             (4, 1, 2, 1, 4, 0, 0, 1.07, "idle_tight"), (6, 0, 0, 0, 6, 0, 4, 0.98, "queuing"),
             (6, 4, 2, 2, 1, 1, 0, 1.08, "idle_ample"),
-            (6, 3, 2, 2, 2, 1, 0, 1.37, "idle_ample"), (4, 1, 2, 2, 2, 1, 0, 1.09, "idle_ample"),
-            (6, 0, 0, 0, 6, 0, 2, 1.06, "queuing"), (6, 4, 2, 2, 2, 0, 0, 0.78, "idle_ample"),
-            (6, 3, 2, 2, 3, 0, 0, 1.30, "idle_ample")])
+            (6, 3, 2, 2, 2, 1, 0, 1.14, "idle_ample"), (4, 1, 2, 2, 2, 1, 0, 1.09, "idle_ample"),
+            (6, 0, 0, 0, 6, 0, 2, 1.06, "queuing"), (6, 4, 2, 2, 2, 0, 0, 1.05, "idle_ample"),
+            (6, 3, 2, 2, 3, 0, 0, 1.10, "idle_ample")])
         self.assertEqual([p["totalPrice"] for p in stations[0]["priceSchedule"]], [0.76, 1.1, 1.43, 1.69])
         self.assertEqual(stations[0]["guns"][0]["gunCode"], "4401060101")
         for station in stations:
@@ -184,19 +205,134 @@ class ApiTest(unittest.TestCase):
             self.assertEqual(station["estimatedWaitMinutes"], station["queueCount"] * 5)
             self.assertEqual(station["freeTotalGuns"], sum(g["status"] == "idle" for g in station["guns"]))
 
-    def test_filters_and_keyword(self):
+    @patch("backend.guide.datetime")
+    def test_filters_and_keyword(self, clock):
+        clock.now.return_value.strftime.return_value = "12:00"
         def ids(**params):
             data = self.get("/api/stations?" + urlencode(params))
             self.assertEqual(data["summary"]["stationCount"], len(data["stations"]))
             return [int(s["id"][-2:]) for s in data["stations"]]
         self.assertEqual(ids(filter="no_queue"), [1, 4, 5, 7, 8, 9, 11, 12])
-        self.assertEqual(ids(filter="low_price"), [4, 11, 6, 10, 5, 7, 9, 1, 3, 12, 8, 2])
+        self.assertEqual(ids(filter="low_price"), [11, 4, 5, 1, 7, 9, 12, 8, 6, 10, 3, 2])
         self.assertEqual(ids(filter="free_parking"), [1, 2, 4, 5, 6, 7, 8, 9, 10, 11])
         self.assertEqual(ids(keyword="天河区", filter="free_parking"), [1, 2])
         self.assertEqual(ids(keyword="会展"), [4])
         self.assertEqual(ids(keyword="天河路299号"), [1])
         self.assertEqual(ids(keyword="不存在"), [])
         self.get("/api/stations?filter=unknown", expected=400)
+
+    def test_guangzhou_tariff_boundaries(self):
+        cases = [
+            (6, 1100, "高峰", "10:00-12:00", 1.05),
+            (7, 0, "低谷", "00:00-08:00", 0.38),
+            (7, 759, "低谷", "00:00-08:00", 0.38),
+            (7, 800, "平段", "08:00-10:00", 0.72),
+            (7, 1000, "高峰", "10:00-12:00", 1.05),
+            (7, 1100, "尖峰", "11:00-12:00", 1.31),
+            (7, 1200, "平段", "12:00-14:00", 0.72),
+            (8, 1400, "高峰", "14:00-19:00", 1.05),
+            (8, 1500, "尖峰", "15:00-17:00", 1.31),
+            (9, 1659, "尖峰", "15:00-17:00", 1.31),
+            (9, 1700, "高峰", "14:00-19:00", 1.05),
+            (9, 1900, "平段", "19:00-24:00", 0.72),
+            (9, 2359, "平段", "19:00-24:00", 0.72),
+            (10, 1500, "高峰", "14:00-19:00", 1.05),
+        ]
+        for month, hhmm, label, span, elec in cases:
+            with self.subTest(month=month, hhmm=hhmm):
+                self.now.return_value = self.now.return_value.replace(month=month, hour=hhmm//100, minute=hhmm%100)
+                station = self.station()
+                for p in (station, station["fastPricing"], station["slowPricing"],
+                          self.get("/api/scan?code=4401060107"), self.get(DASH, NORTH)["stations"][0]):
+                    self.assertEqual((p["periodLabel"], p["currentTimeRange"], p["elecPrice"]),
+                                     (label, span, elec))
+                    self.assertEqual([r["period"] for r in p["priceSchedule"] if r["isCurrent"]], [label])
+
+    def test_station_and_gun_tariffs(self):
+        public = self.get("/api/stations")["stations"]
+        self.assertEqual(sum(s["slowPricing"] is not None for s in public), 8)
+        for who in (HQ, NORTH, SOUTH):
+            for s in self.get(DASH, who)["stations"]:
+                original = next(row for row in public if row["id"] == s["id"])
+                for key in ("fastPricing", "slowPricing", "minTotalPrice"):
+                    self.assertEqual(s[key], original[key])
+                for gun, public_gun in zip(s["guns"], original["guns"], strict=True):
+                    for key in ("gunId", "elecPrice", "servicePrice", "totalPrice"):
+                        self.assertEqual(gun[key], public_gun[key])
+        for s in public:
+            fast, slow = s["fastPricing"], s["slowPricing"]
+            fields = ("elecPrice", "servicePrice", "totalPrice")
+            for k in (*fields, "priceSchedule", "currentTimeRange", "periodLabel"):
+                self.assertEqual(s[k], fast[k])
+            self.assertEqual((fast["chargeType"], fast["powerKw"]), ("fast", 180))
+            self.assertIs(slow is None, s["totalSlowGuns"] == 0)
+            if slow:
+                self.assertEqual((slow["chargeType"], slow["powerKw"]), ("slow", 7))
+                self.assertTrue(0.15 <= slow["servicePrice"] <= 0.22 < fast["servicePrice"])
+                self.assertEqual([r["elecPrice"] for r in slow["priceSchedule"]],
+                                 [r["elecPrice"] for r in fast["priceSchedule"]])
+            self.assertEqual(s["minTotalPrice"], (slow or fast)["totalPrice"])
+            for g in s["guns"]:
+                price = fast if g["type"] == "fast" else slow
+                for k in fields:
+                    self.assertEqual(g[k], price[k])
+
+    @patch("backend.state.monotonic", return_value=0)
+    def test_slow_scan_price_guards_and_wallet_split(self, clock):
+        scan = self.get("/api/scan?code=4401060107")
+        self.assertEqual(scan["priceSchedule"], self.station()["slowPricing"]["priceSchedule"])
+        self.assertEqual((scan["servicePrice"], scan["totalPrice"]), (0.18, 0.90))
+        body = dict(stationId="st_01", gunId=scan["gun"]["gunId"], payMode="wallet",
+                    expectedTotalPrice=0.90, expectedElecPrice=0.72, expectedServicePrice=0.18)
+        for key, value in (("expectedTotalPrice", 1.10), ("expectedServicePrice", 0.38),
+                           ("expectedElecPrice", 0.71)):
+            self.post(START, C1, {**body, key: value}, 409)
+        self.now.return_value = self.now.return_value.replace(hour=14)
+        self.post(START, C1, body, 409)
+        self.assertEqual(self.get(STATE, C1)["wallet"]["transactions"], [])
+        self.now.return_value = self.now.return_value.replace(hour=13)
+        order = self.post(START, C1, body)["order"]
+        self.assertEqual((order["chargeType"], order["ratedPowerKw"], order["periodLabel"]), ("slow", 7, "平段"))
+        self.post(PRICE.format("st_01"), HQ, dict(elecPrice=0.80, fastServicePrice=0.4, slowServicePrice=0.2))
+        self.now.return_value = self.now.return_value.replace(month=7, hour=15)
+        clock.return_value = 10
+        done = self.stop(order)
+        self.assertEqual((done["elecPrice"], done["servicePrice"], done["totalPrice"]), (0.72, 0.18, 0.90))
+        self.assertEqual((done["kwh"], done["elecFee"], done["serviceFee"], done["actualAmount"],
+                          done["refundAmount"]), (4.30, 3.10, 0.77, 3.87, 46.13))
+        self.assertEqual(done["splitDetail"], dict(gridElecAmount=3.10, platformFeeAmount=0.08,
+                                                   merchantShareAmount=0.69))
+        self.assertEqual(self.get(STATE, C1)["wallet"]["balance"], 124.63)
+        self.assert_split(done)
+        for who in (HQ, NORTH):
+            record = self.get(DASH, who)["clearingLedger"]["records"][0]
+            self.assertEqual(record["orderId"], done["orderId"])
+            self.assertEqual({k: record[k] for k in done["splitDetail"]}, done["splitDetail"])
+            self.assert_split(record)
+
+    def test_enterprise_tariffs_and_ops_redaction(self):
+        path = PRICE.format("st_01")
+        change = dict(elecPrice=0.81, fastServicePrice=0.41, slowServicePrice=0.21)
+        for who in (OPS, SOUTH):
+            self.post(path, who, change, 403)
+        for field in ("fastServicePrice", "slowServicePrice"):
+            self.post(path, NORTH, {**change, field: 0.123}, 400)
+        self.assertEqual(self.station()["totalPrice"], 1.10)
+        changed = self.post(path, NORTH, change)
+        self.assertEqual((changed["totalPrice"], changed["slowPricing"]["totalPrice"]), (1.22, 1.02))
+        self.assertEqual(self.get("/api/scan?code=4401060107")["totalPrice"], 1.02)
+        self.now.return_value = self.now.return_value.replace(hour=10)
+        self.assertEqual(self.station()["minTotalPrice"], 1.26)
+        self.post(path, HQ, dict(elecPrice=1.02, servicePrice=0.35))
+        self.now.return_value = self.now.return_value.replace(hour=19)
+        s = self.station()
+        self.assertEqual((s["elecPrice"], s["servicePrice"], s["minTotalPrice"]), (0.81, 0.35, 1.02))
+        self.assertEqual([r["elecPrice"] for r in s["priceSchedule"]], [0.38, 0.81, 1.02, 1.31])
+        self.assertIsNone(self.post(PRICE.format("st_02"), HQ, dict(elecPrice=0.82))["slowPricing"])
+        self.assert_ops_redacted(self.get(DASH, OPS))
+        response = self.post(GUN.format("st_01_g07"), OPS, dict(status="fault", reason="slowPricing"))
+        self.assert_ops_redacted(response)
+        self.assert_ops_redacted(self.get(DASH, OPS))
 
     def test_merchant_row_isolation(self):
         for who, mid, ids, other in (
@@ -227,8 +363,8 @@ class ApiTest(unittest.TestCase):
         self.assertIsNone(data["clearingLedger"])
         self.assertEqual(set(data["metrics"]), {"stationCount", "totalGuns", "idleGuns", "chargingGuns",
                                                "faultGuns", "totalQueuingCars", "openWorkOrderCount",
-                                               "faultStationCount", "overloadStationCount",
-                                               "totalLivePowerKw", "ratedCapacityKw", "loadPercent"})
+                                               "faultStationCount"})
+        self.assert_ops_redacted(data)
         self.assertEqual(len(data["stations"]), 12)
         self.assertNotRegex(json.dumps([data["stations"], data["metrics"]], ensure_ascii=False).lower(),
                             "price|amount|fee|revenue|balance|ledger|settle|withdraw|¥|元|分账")
@@ -238,6 +374,23 @@ class ApiTest(unittest.TestCase):
             self.assertGreater(len(job["suggestAction"]), 12)
             self.assertEqual(job["gunId"], next(g["gunId"] for g in self.station(job["stationId"])["guns"]
                                                 if g["status"] == "fault"))
+
+    def assert_ops_redacted(self, data):
+        self.assertNotRegex(json.dumps(data, ensure_ascii=False),
+                            r"(?i)livePowerKw|ratedCapacityKw|loadPercent|overload|voltageV|currentA|"
+                            r"chargeSessionId|gridElecAmount|elecFee|实时功率|负载率|price|pricing|"
+                            r"periodLabel|timeRange|isCurrent|nextLowPeriodTip|电价|服务费|单价|¥")
+
+    def test_ops_restricted_mutations_and_portals(self):
+        gun = GUN.format("st_01_g01")
+        for status in ("fault", "idle"):
+            data = self.post(gun, OPS, dict(status=status, reason="负载率很高，显示实时功率"))
+            self.assert_ops_redacted(data)
+            self.assert_ops_redacted(self.get(DASH, OPS))
+        for who in (OPS, NORTH, SOUTH, HQ):
+            self.get("/api/stations", who, 403)
+            self.get("/api/scan?code=4401060101", who, 403)
+        self.assertIn("livePowerKw", self.get("/api/scan?code=4401060101", C1)["gun"])
 
     def test_join_cancel_and_position_updates(self):
         self.queue(sid="st_01", expected=400)
@@ -551,6 +704,94 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(self.race(WITHDRAW, [SOUTH, SOUTH], {"amount": amount}), [200, 400])
         self.assertEqual(self.get(DASH, SOUTH)["metrics"]["merchantAvailableBalance"], 0)
 
+    def test_energy_scopes_periods_and_totals(self):
+        self.get(ENERGY, expected=401)
+        for who in (C1, OPS):
+            self.get(ENERGY, who, 403)
+        for who, foreign in ((NORTH, "st_04"), (SOUTH, "st_01")):
+            self.get(ENERGY + "?stationId=" + foreign, who, 403)
+        for query in ("period=week", "period=month&date=2025-13", "period=day&date=2025-02-29",
+                      "period=day&date=2025-09", "period=history&date=2025-01"):
+            self.get(ENERGY + "?" + query, HQ, 400)
+        self.get(ENERGY + "?stationId=unknown", HQ, 404)
+        empty = self.get(ENERGY + "?period=day&date=2000-02-29", HQ)
+        self.assertEqual(empty["totals"], dict(kwh=0, elecFee=0, orderCount=0))
+        self.assertEqual(empty["breakdown"], [])
+        for who in (HQ, NORTH, SOUTH):
+            dash = self.get(DASH, who)
+            rows = dash["clearingLedger"]["records"]
+            history = self.get(ENERGY, who)
+            self.assertGreaterEqual(len(history["breakdown"]), 2)
+            self.assertEqual({r["stationId"] for r in history["stations"]},
+                             {r["stationId"] for r in rows})
+            for period, prefix, width in (("history", "", 7), ("month", rows[0]["settledAt"][:7], 10),
+                                           ("day", rows[0]["settledAt"][:10], 13)):
+                for sid in ("", rows[0]["stationId"]):
+                    report = self.get(ENERGY + "?" + urlencode(dict(period=period, date=prefix, stationId=sid)), who)
+                    selected = [r for r in rows if r["settledAt"].startswith(prefix)
+                                and (not sid or sid == r["stationId"])]
+                    self.assertEqual(report["totals"], dict(orderCount=len(selected),
+                        kwh=round(sum(r["kwh"] for r in selected), 2),
+                        elecFee=round(sum(r["gridElecAmount"] for r in selected), 2)))
+                    self.assertEqual({r["key"] for r in report["breakdown"]},
+                                     {r["settledAt"][:width] for r in selected})
+                    for group in ("stations", "breakdown"):
+                        for key, amount in report["totals"].items():
+                            self.assertEqual(round(sum(r[key] for r in report[group]), 2), amount)
+
+    @patch("backend.state.monotonic")
+    def test_enterprise_stop_wallet_and_energy(self, clock):
+        clock.return_value = 0
+        base = self.get(ENERGY + "?stationId=st_01", NORTH)["totals"]
+        other = self.get(ENERGY, SOUTH)
+        order = self.post(START, C1, dict(stationId="st_01", gunId="st_01_g01", payMode="wallet"))["order"]
+        self.post(PRICE.format("st_01"), HQ, dict(elecPrice=1, servicePrice=1))
+        self.assertEqual(self.get(ENERGY + "?stationId=st_01", NORTH)["totals"], base)
+        clock.return_value = 10
+        gun = self.get(DASH, NORTH)["stations"][0]["guns"][0]
+        self.assertTrue(gun["hasOrder"])
+        path, body = STOP_GUN.format(gun["gunId"]), dict(expectedSessionId=gun["chargeSessionId"])
+        self.post(path, expected=401)
+        for who in (C1, OPS, SOUTH):
+            self.post(path, who, body, 403)
+        self.post(path, NORTH, {}, 400)
+        done = self.post(path, NORTH, body)
+        self.assertEqual((done["orderId"], done["kwh"], done["actualAmount"], done["refundAmount"]),
+                         (order["orderId"], 4.3, 4.73, 45.27))
+        self.post(path, HQ, body, 409)
+        self.stop(order, expected=409)
+        state = self.get(STATE, C1)
+        self.assertIsNone(state["activeOrder"])
+        self.assert_split(state["orders"][0])
+        self.assertEqual(state["wallet"]["balance"], 123.77)
+        self.assertEqual(len(state["wallet"]["transactions"]), 2)
+        totals = self.get(ENERGY + "?stationId=st_01", NORTH)["totals"]
+        self.assertEqual(totals, dict(kwh=round(base["kwh"]+4.3, 2), elecFee=round(base["elecFee"]+3.10, 2),
+                                      orderCount=base["orderCount"]+1))
+        self.assertEqual(self.get(ENERGY, SOUTH), other)
+
+    def test_stop_seed_stale_confirmation_and_race(self):
+        before = self.get(ENERGY, HQ)
+        gun = self.get(DASH, HQ)["stations"][1]["guns"][0]
+        self.assertFalse(gun["hasOrder"])
+        path = STOP_GUN.format(gun["gunId"])
+        old = dict(expectedSessionId=gun["chargeSessionId"])
+        self.assertIsNone(self.post(path, HQ, old)["orderId"])
+        self.assertEqual(self.get(ENERGY, HQ), before)
+        self.post(path, HQ, old, 409)
+        self.post(STOP_GUN.format("st_03_g04"), HQ, old, 409)
+        self.post(STOP_GUN.format("st_02_g99"), HQ, old, 404)
+        order = self.start(sid="st_02")
+        self.post(path, NORTH, old, 409)
+        self.assertEqual(self.get(STATE, C1)["activeOrder"]["orderId"], order["orderId"])
+        current = self.get(DASH, NORTH)["stations"][1]["guns"][0]["chargeSessionId"]
+        self.assertEqual(self.race(path, [HQ, NORTH], dict(expectedSessionId=current)), [200, 409])
+        self.assertEqual(self.get(ENERGY, HQ)["totals"]["orderCount"], before["totals"]["orderCount"]+1)
+        self.assertEqual(self.station("st_02")["guns"][0]["status"], "idle")
+        south = self.start(sid="st_04")
+        self.post(STOP_GUN.format("st_04_g01"), HQ, dict(expectedSessionId=south["orderId"]))
+        self.assertEqual(self.get(STATE, C1)["orders"][0]["stoppedByRole"], "hq_admin")
+
     def test_static_get_head_mime_and_traversal(self):
         for rel, url, mime in (
             ("index.html", "/", "text/html"),
@@ -575,6 +816,7 @@ class ApiTest(unittest.TestCase):
             self.assertEqual(data, dict(
                 stationId="st_01", stationName="天河体育中心超充站", district="天河区",
                 periodLabel="平段", elecPrice=0.72, servicePrice=0.38, totalPrice=1.1,
+                currentTimeRange="12:00-14:00", priceSchedule=self.station()["priceSchedule"],
                 parkingRule="充电免停2小时", healthStatus="normal", gun=self.station()["guns"][0]))
         for code, status in (("st_03_g04", "fault"), ("st_01_g05", "charging"), ("4401060107", "idle")):
             self.assertEqual(self.get("/api/scan?code=" + code)["gun"]["status"], status)
@@ -619,8 +861,9 @@ class ApiTest(unittest.TestCase):
             clock.return_value = sec
             self.assert_power(self.get("/api/stations"), public=True)
             self.assert_power(self.get("/api/stations?filter=no_queue"), public=True)
-            for who in (HQ, NORTH, SOUTH, OPS):
+            for who in (HQ, NORTH, SOUTH):
                 self.assert_power(self.get(DASH, who))
+            self.assert_ops_redacted(self.get(DASH, OPS))
             for who in (C1, C2):
                 order = self.get(STATE, who)["activeOrder"]
                 gun = self.get("/api/scan?code=" + order["gunCode"])["gun"]
@@ -753,7 +996,8 @@ class ApiTest(unittest.TestCase):
             self.assert_split(order)
         # 验证琶洲站 (¥0.78/度) 钱包冻结 ¥50 且设 100% 自动停充时，54.97 度精准实扣 ¥42.88、退差 ¥7.12
         self.post(SETTINGS, C1, dict(targetSoc=100, autoStopOnTargetSoc=True))
-        self.post(START, C1, dict(stationId="st_04", gunId="st_04_g01", payMode="wallet"))
+        with patch("backend.seed.guangzhou_now", return_value=self.now.return_value.replace(hour=7)):
+            self.post(START, C1, dict(stationId="st_04", gunId="st_04_g01", payMode="wallet"))
         clock.return_value += 300
         pazhou_done = self.get(STATE, C1)["orders"][0]
         self.assertEqual((pazhou_done["kwh"], pazhou_done["actualAmount"], pazhou_done["refundAmount"]),
@@ -801,10 +1045,13 @@ class ApiTest(unittest.TestCase):
             self.assertNotIn("openWorkOrderCount", s)
             scan = self.get("/api/scan?code=" + s["guns"][0]["gunCode"])
             self.assertEqual((scan["stationId"], scan["healthStatus"]), (s["id"], s["healthStatus"]))
-        for who, faults, overloads in ((HQ, 4, 3), (OPS, 4, 3), (NORTH, 2, 1), (SOUTH, 2, 2)):
+        for who, faults, overloads in ((HQ, 4, 3), (OPS, 4, None), (NORTH, 2, 1), (SOUTH, 2, 2)):
             dash = self.get(DASH, who)
             m = dash["metrics"]
-            self.assertEqual((m["faultStationCount"], m["overloadStationCount"]), (faults, overloads))
+            self.assertEqual((m["faultStationCount"], m.get("overloadStationCount")), (faults, overloads))
+            if who == OPS:
+                self.assertNotIn("overloadStationCount", m)
+                self.assertEqual(dash["stations"][1]["healthStatus"], "queuing")
             self.assertEqual(m["openWorkOrderCount"], faults)
             for s in dash["stations"]:
                 self.assertEqual(s["openWorkOrderCount"], s["faultGuns"])
@@ -887,6 +1134,205 @@ class ApiTest(unittest.TestCase):
         self.assertTrue(self.get(STATE, C2)["settings"]["locationGranted"])
         self.post("/api/demo/reset", HQ)
         self.assertEqual(self.get(STATE, C1)["settings"], initial)
+
+    def test_station_management_scope(self):
+        for sid, owner, other in (("st_01", NORTH, SOUTH), ("st_04", SOUTH, NORTH)):
+            guide = GUIDE.format(sid)
+            reviews = REVIEWS.format(sid)
+            version = self.get(guide, owner)["guide"]["version"]
+            first = self.get(reviews, HQ)["reviews"][0]
+            self.assertEqual(self.get(reviews, owner)["reviews"][0], first)
+            reply = reviews + "/" + first["reviewId"] + "/reply"
+            for who, code in ((None, 401), (OPS, 403), (C1, 403), (other, 403)):
+                self.get(guide, who, code)
+                self.get(reviews, who, code)
+                self.post(guide, who, dict(version=version, mode="paused", merchantId="x"), code)
+                self.post(reply, who, dict(text="越权回复"), code)
+            self.assertEqual(self.get(guide, HQ)["guide"]["version"], version)
+            self.assertNotIn("replies", self.get(reviews, owner)["reviews"][0])
+            self.assertNotIn("management", self.get(DASH, OPS)["stations"][0])
+        self.get(GUIDE.format("missing"), HQ, 404)
+        self.post(REVIEWS.format("st_01") + "/" + first["reviewId"] + "/reply",
+                  NORTH, dict(text="其他站的评价"), 404)
+
+    def test_guide_atomic_publish_and_edit_conflict(self):
+        path = GUIDE.format("st_01")
+        before = self.get(path, HQ)["guide"]
+        v = before["version"]
+        for bad in (dict(mode="closed"), dict(opensAt="27:00"), dict(closesAt="9:15"),
+                    dict(mode="daily", opensAt="12:00", closesAt="12:00"),
+                    dict(entrance=" "), dict(entrance="长"*161), dict(facilities="休息区"),
+                    dict(facilities=[None]), dict(facilities=["长"*17]), dict(merchantId="m_south"),
+                    dict(photos={"other": PHOTO}), dict(photos={"entrance":PHOTO,"bays":"data:text/html,x"}),
+                    dict(photos={"entrance":"data:image/jpeg;base64,ZmFrZQ=="})):
+            self.post(path, NORTH, dict(bad, version=v), 400)
+        self.assertEqual(before, self.get(path, HQ)["guide"])
+        saved = self.post(path, NORTH, dict(version=v, entrance="  东门下至 B2 ",
+                                           facilities=[" 便利店", "便利店", "洗车点"]))["guide"]
+        self.post(path, HQ, dict(version=v, entrance="过时信息"), 409)
+        public = self.station()["guide"]
+        self.assertEqual(public["entrance"], "东门下至 B2")
+        self.assertEqual(public["facilities"], ["便利店", "洗车点"])
+        self.assertEqual(saved, self.get(path, HQ)["guide"])
+        self.post(path, HQ, dict(version=saved["version"], facilities=[]))
+        self.assertEqual(self.station()["guide"]["facilities"], [])
+
+    def test_uploaded_photo_lifecycle(self):
+        path = GUIDE.format("st_01")
+        def save(photos):
+            g = self.get(path, NORTH)["guide"]
+            self.post(path, NORTH, dict(version=g["version"], photos=photos))
+            return self.station()["guide"]["photos"]
+        first = save(dict(entrance=PHOTO, bays=PHOTO, equipment=PHOTO))
+        self.assertEqual(set(first), {"entrance","bays","equipment"})
+        for url in first.values():
+            status, headers, data = self.http("GET", url)
+            self.assertEqual((status, headers["Content-Type"]), (200, "image/jpeg"))
+            self.assertEqual(data, base64.b64decode(PHOTO.split(",")[1]))
+            self.assertEqual(self.http("HEAD", url)[2], b"")
+        changed = save(dict(entrance=PHOTO, equipment=None))
+        self.assertEqual(changed["bays"], first["bays"])
+        self.assertNotIn("equipment", changed)
+        self.assertNotEqual(changed["entrance"], first["entrance"])
+        for slot in ("entrance", "equipment"):
+            self.assertEqual(self.http("GET", first[slot])[0], 404)
+        self.assertNotIn("data:image", json.dumps(self.get("/api/stations")))
+        self.post("/api/demo/reset", HQ)
+        self.assertEqual(self.station()["guide"]["photos"], {})
+        self.assertEqual(self.http("GET", changed["entrance"])[0], 404)
+
+    @patch("backend.guide.datetime")
+    def test_published_hours_control_scan_queue_and_start(self, clock):
+        def change(sid, **patch_body):
+            path = GUIDE.format(sid)
+            version = self.get(path, HQ)["guide"]["version"]
+            self.post(path, HQ, dict(patch_body, version=version))
+        at = clock.now.return_value.strftime
+        change("st_01", mode="daily", opensAt="21:00", closesAt="06:30")
+        for hour, opened in (("21:00", True), ("00:30", True), ("06:29", True),
+                             ("06:30", False), ("20:59", False)):
+            at.return_value = hour
+            self.assertIs(self.station()["guide"]["isOpen"], opened)
+        self.start(expected=409)
+        self.assertFalse(self.get("/api/scan?code=4401060101")["isOpen"])
+        change("st_01", mode="allDay")
+        order = self.start()
+        change("st_01", mode="paused")
+        self.assertEqual(self.stop(order)["status"], "completed")
+        self.start(expected=409)
+        self.queue()
+        change("st_02", mode="paused")
+        self.queue(C2, expected=409)
+        self.queue(action="cancel")
+        self.assertIsNone(self.get(STATE, C1)["activeQueue"])
+
+    def test_public_and_personal_review_replies(self):
+        path = REVIEWS.format("st_01")
+        public = "/api/stations/st_01/reviews"
+        order = self.stop(self.start())
+        self.post("/api/orders/" + order["orderId"] + "/review", C1, dict(rating=5, comment="很好"))
+        initial = self.get(path, NORTH)
+        rid = initial["reviews"][0]["reviewId"]
+        reply = path + "/" + rid + "/reply"
+        for invalid in (" ", None, 42, "字"*301):
+            self.post(reply, HQ, dict(text=invalid), 400)
+        self.post(reply, NORTH, dict(text="谢谢支持", role="hq_admin"))
+        self.post(reply, HQ, dict(text="平台已收到"))
+        self.post(reply, SOUTH, dict(text="越权"), 403)
+        self.post(reply, NORTH, dict(text="旧版本"), 409)
+        self.post(reply, NORTH, dict(text="已反馈给站点", previous="谢谢支持"))
+        current = self.get(public)
+        self.assertNotEqual(current["version"], initial["version"])
+        row = current["reviews"][0]
+        self.assertNotIn("reviewId", row)
+        self.assertEqual({r["role"]:r["text"] for r in row["replies"]},
+                         {"merchant":"已反馈给站点", "hq_admin":"平台已收到"})
+        self.assertEqual(self.get(STATE, C1)["orders"][0]["review"], row)
+        self.assertEqual(self.get(STATE, C2)["orders"], [])
+        summary = self.get(DASH, NORTH)["stations"][0]["management"]
+        self.assertEqual((summary["reviewCount"], summary["pendingCount"]), (2, 1))
+        self.assertNotIn("已反馈给站点", json.dumps(self.get(DASH, HQ), ensure_ascii=False))
+        self.post("/api/demo/reset", HQ)
+        self.post(reply, HQ, dict(text="过期评价"), 404)
+
+    def test_station_guide_and_review_privacy(self):
+        path = "/api/stations/st_01/reviews"
+        stations = self.get("/api/stations")["stations"]
+        for s in stations:
+            guide = s["guide"]
+            self.assertTrue(guide["facilities"] and guide["entrance"] and guide["hours"])
+            self.assertIn(guide["scene"], ("garage", "solar", "hub"))
+        self.assertEqual(self.http("GET", "/assets/station-scenes.png")[1]["Content-Type"], "image/png")
+        self.assertTrue(self.get(path)["reviews"][0]["sample"])
+        self.get("/api/stations/unknown/reviews", expected=404)
+        for who in (HQ, NORTH, SOUTH, OPS):
+            self.get(path, who, 403)
+            self.assertNotIn("guide", self.get(DASH, who)["stations"][0])
+            self.post("/api/orders/x/review", who, expected=403)
+
+    @patch("backend.guide.datetime")
+    def test_station_opening_boundaries(self, clock):
+        at = clock.now.return_value.strftime
+        at.return_value = "07:59"
+        self.assertFalse(self.station("st_09")["guide"]["isOpen"])
+        self.assertTrue(self.station()["guide"]["isOpen"])
+        self.start(sid="st_09", expected=409)
+        self.queue(sid="st_09", expected=409)
+        code = self.station("st_09")["guns"][0]["gunCode"]
+        self.assertFalse(self.get("/api/scan?code=" + code)["isOpen"])
+        self.assertNotIn("st_09", [s["id"] for s in self.get("/api/stations?filter=no_queue")["stations"]])
+        at.return_value = "08:00"
+        order = self.start(sid="st_09")
+        at.return_value = "22:00"
+        self.assertFalse(self.station("st_09")["guide"]["isOpen"])
+        self.assertEqual(self.stop(order)["status"], "completed")
+
+    def test_verified_reviews_once_per_completed_order(self):
+        order = self.start()
+        path = "/api/orders/" + order["orderId"] + "/review"
+        body = dict(rating=4, comment="  车位好找  ", stationId="st_02")
+        self.post(path, body=body, expected=401)
+        self.post(path, C1, body, 409)
+        self.stop(order)
+        self.post(path, C2, body, 403)
+        for invalid in (True, 0, 6, 1.5, "3"):
+            self.post(path, C1, dict(rating=invalid), 400)
+        for invalid in (None, "评"*201):
+            self.post(path, C1, dict(rating=3, comment=invalid), 400)
+        self.post(path, C1, body)
+        self.post(path, C1, body, 409)
+        self.assertEqual(self.station()["guide"]["rating"], 4.5)
+        self.assertEqual(self.station("st_02")["guide"]["reviewCount"], 1)
+        review = self.get("/api/stations/st_01/reviews")["reviews"][0]
+        self.assertEqual(set(review), {"createdAt", "rating", "comment", "sample"})
+        self.assertEqual(review["comment"], "车位好找")
+        self.assertEqual(self.get(STATE, C1)["orders"][0]["review"], review)
+        self.assertNotIn("车位好找", json.dumps(self.get(DASH, HQ), ensure_ascii=False))
+        self.post("/api/demo/reset", HQ)
+        self.assertEqual(self.station()["guide"]["reviewCount"], 1)
+
+    def test_customer_profile_isolation_validation_and_reset(self):
+        path = "/api/customer/profile"
+        initial = self.get(STATE, C1)["profile"]
+        other = self.get(STATE, C2)["profile"]
+        update = dict(displayName="广州车主", avatar="bolt", email="user@example.com")
+        self.post(path, body=update, expected=401)
+        for who in (HQ, NORTH, SOUTH, OPS):
+            self.post(path, who, update, 403)
+        for changes in (dict(displayName=" "), dict(displayName="字"*17), dict(avatar="x"),
+                        dict(email=True), dict(email="bad@"), dict(displayName="a\nb")):
+            self.post(path, C1, dict(update, **changes), 400)
+        self.assertEqual(self.get(STATE, C1)["profile"], initial)
+        another_token = self.login(C1)["token"]
+        self.post(path, C1, dict(update, role="hq_admin", username=C2))
+        self.tokens[C1] = another_token
+        self.assertEqual(self.get("/api/auth/me", C1)["user"]["displayName"], update["displayName"])
+        self.assertEqual(self.get(STATE, C1)["profile"], update)
+        self.assertEqual(self.get(STATE, C2)["profile"], other)
+        self.assertEqual(self.login(C1)["user"]["displayName"], update["displayName"])
+        self.post("/api/demo/reset", HQ)
+        self.assertEqual(self.get(STATE, C1)["profile"], initial)
+        self.assertEqual(self.get("/api/auth/me", C1)["user"]["displayName"], initial["displayName"])
 
     def test_offline_map(self):
         html = self.http("GET", "/")[2].decode()

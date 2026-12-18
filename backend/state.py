@@ -1,15 +1,17 @@
 """每个 HTTP 服务实例独立的内存状态，调用方持锁执行一次完整请求。"""
 
 import re
+from datetime import date
 from math import isfinite
 from time import monotonic
 from uuid import uuid4
 
+from .guide import average_rating, edited_guide, initial_guides, initial_reviews, opening
 from .ledger import (cutoff_kwh, dec, initial_ledger, live_meter, rmb_dec, settle,
                      stamp, subledger, target_kwh, withdrawal)
 from .power import gun_view
-from .seed import ACCOUNTS, BALANCES, customer_settings, make_stations, tariff
-from .views import ops_job, ops_gun, station_view
+from .seed import ACCOUNTS, BALANCES, current_period, customer_settings, make_stations, tariff
+from .views import PRICE_FIELDS, TARIFF_FIELDS, energy_report, ops_job, ops_gun, station_view
 
 
 class ApiError(Exception):
@@ -70,13 +72,22 @@ class State:
     def reset(self):
         self.passwords = {name: password for name, (password, _) in ACCOUNTS.items()}
         self.wallets = {uid: dict(balance=value, transactions=[]) for uid, value in BALANCES.items()}
+        self.guides = initial_guides()
+        self.photos = {}
+        self.reviews = initial_reviews()
+        self.review_versions = {sid: uuid4().hex for sid in self.reviews}
+        self.profiles = {u["id"]: dict(displayName=u["displayName"], avatar="user", email="")
+                         for _, u in ACCOUNTS.values() if u["role"] == "customer"}
         self.settings = {u["id"]: customer_settings(u["plateNumber"], u["id"])
                          for _, u in ACCOUNTS.values() if u["role"] == "customer"}
         for session in self.sessions.values():
             user = session["user"]
             if user["role"] == "customer":
-                user["plateNumber"] = self.settings[user["id"]]["plateNumber"]
+                self.sync_profile(user)
         self.stations = make_stations()
+        # 每次占枪对应一个会话。预置在充枪没有客户订单，也需要防止旧确认误停下一单。
+        self.charge_sessions = {g["gunId"]: uuid4().hex for s in self.stations.values()
+                                for g in s["guns"] if g["status"] == "charging"}
         self.records, self.withdrawals = initial_ledger(self.stations)
         self.tickets = {}
         self.queue_serial = {k: len(s["queueVehicles"]) for k, s in self.stations.items()}
@@ -89,6 +100,29 @@ class State:
                     self.mark_fault(station, gun, gun["faultReason"])
         return {"reset": True}
 
+    def sync_profile(self, user):
+        settings = self.settings[user["id"]]
+        user.update(plateNumber=settings["plateNumber"],
+                    displayName=self.profiles[user["id"]]["displayName"])
+
+    def update_profile(self, user, body):
+        name = body.get("displayName")
+        avatar = body.get("avatar")
+        email = body.get("email", "")
+        if not isinstance(name, str) or not 1 <= len(name.strip()) <= 16 or not name.strip().isprintable():
+            raise ApiError(400, "昵称须为 1 至 16 个可显示字符")
+        if avatar not in ("user", "bolt", "battery", "plug"):
+            raise ApiError(400, "请选择有效的头像")
+        if not isinstance(email, str) or len(email) > 120 or (
+                email and not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email)):
+            raise ApiError(400, "请填写有效的联系邮箱")
+        uid = user["id"]
+        self.profiles[uid] = dict(displayName=name.strip(), avatar=avatar, email=email)
+        for session in self.sessions.values():
+            if session["user"]["id"] == uid:
+                self.sync_profile(session["user"])
+        return dict(profile=self.profiles[uid], user=user)
+
     def login(self, body):
         username = body.get("username")
         entry = ACCOUNTS.get(username) if isinstance(username, str) else None
@@ -96,7 +130,7 @@ class State:
             raise ApiError(401, "账号或密码错误")
         user = dict(entry[1], username=username)
         if user["role"] == "customer":
-            user["plateNumber"] = self.settings[user["id"]]["plateNumber"]
+            self.sync_profile(user)
         portal = body.get("portal")
         if portal not in ("customer", "enterprise"):
             raise ApiError(400, "登录门户无效")
@@ -147,11 +181,15 @@ class State:
             for station in self.stations.values():
                 for gun in station["guns"]:
                     if match[1] in (gun["gunId"], gun["gunCode"]):
-                        keys = ("district", "periodLabel", "elecPrice", "servicePrice",
-                                "totalPrice", "parkingRule")
+                        view = station_view(station)
+                        price = view[gun["type"] + "Pricing"]
+                        hours = opening(self.guides[station["id"]])
                         return dict(stationId=station["id"], stationName=station["name"],
-                                    healthStatus=station_view(station)["healthStatus"],
-                                    gun=gun_view(gun), **{k: station[k] for k in keys})
+                                    district=station["district"], parkingRule=station["parkingRule"],
+                                    healthStatus=view["healthStatus"],
+                                    gun=find(view["guns"], "gunId", gun["gunId"]),
+                                    **({} if hours["isOpen"] else hours),
+                                    **{k: price[k] for k in TARIFF_FIELDS})
         raise ApiError(404, "未找到对应的充电枪")
 
     def transact(self, uid, kind, amount, oid=None):
@@ -204,7 +242,7 @@ class State:
         self.settings[uid] = settings
         for session in self.sessions.values():
             if session["user"]["id"] == uid:
-                session["user"]["plateNumber"] = settings["plateNumber"]
+                self.sync_profile(session["user"])
         if uid in self.active:
             self.active[uid][0].update(targetSoc=soc, autoStopOnTargetSoc=settings["autoStopOnTargetSoc"])
             self.advance(uid)
@@ -226,6 +264,13 @@ class State:
         station["queueVehicles"].remove(ticket["plateNumber"])
         return dict(cancelled=True, stationQueueCount=len(station["queueVehicles"]))
 
+    def require_open(self, sid):
+        hours = opening(self.guides[sid])
+        if not hours["isOpen"]:
+            if self.guides[sid]["mode"] == "paused":
+                raise ApiError(409, "该站暂停营业，请选择其他场站")
+            raise ApiError(409, "场站休息中，营业时间为 " + hours["hours"])
+
     def queue(self, user, body):
         uid = user["id"]
         sid = required(body, "stationId")
@@ -235,6 +280,7 @@ class State:
             return self.cancel_ticket(uid, station)
         if action != "join":
             raise ApiError(400, "排队操作无效")
+        self.require_open(sid)
         if uid in self.active or uid in self.tickets:
             raise ApiError(409, "您已在排队或充电中")
         if any(norm_plate(user["plateNumber"]) == norm_plate(p)
@@ -257,17 +303,19 @@ class State:
             raise ApiError(409, "已有充电中的订单")
         station = self.station(required(body, "stationId"))
         gun = find(station["guns"], "gunId", required(body, "gunId"))
+        self.require_open(station["id"])
         if gun["status"] != "idle":
             raise ApiError(409, "该枪当前不可用")
+        price = tariff(station, gun["type"], current_period())
         if "expectedTotalPrice" in body:
             expected_price = money(body, "expectedTotalPrice", 20)
-            if expected_price != station["totalPrice"]:
+            if expected_price != price["totalPrice"]:
                 raise ApiError(409, "场站电价已变更，请重新确认最新价格后再启动")
         if "expectedElecPrice" in body:
-            if money(body, "expectedElecPrice", 10) != station["elecPrice"]:
+            if money(body, "expectedElecPrice", 10) != price["elecPrice"]:
                 raise ApiError(409, "场站电费单价已变更，请重新确认后再启动")
         if "expectedServicePrice" in body:
-            if money(body, "expectedServicePrice", 10) != station["servicePrice"]:
+            if money(body, "expectedServicePrice", 10) != price["servicePrice"]:
                 raise ApiError(409, "场站服务费单价已变更，请重新确认后再启动")
         mode = body.get("payMode", "prepay")
         if mode not in ("wallet", "prepay"):
@@ -294,14 +342,15 @@ class State:
                      gunId=gun["gunId"], gunLabel=gun["label"], plateNumber=user["plateNumber"],
                      gunCode=gun["gunCode"], ratedPowerKw=gun["powerKw"], payMode=mode,
                      targetSoc=settings["targetSoc"], autoStopOnTargetSoc=settings["autoStopOnTargetSoc"],
-                     prepayAmount=prepaid, elecPrice=station["elecPrice"],
-                     servicePrice=station["servicePrice"], totalPrice=station["totalPrice"],
+                     prepayAmount=prepaid, chargeType=gun["type"], periodLabel=price["periodLabel"],
+                     **{k: price[k] for k in PRICE_FIELDS},
                      status="charging", startedAt=stamp(), endedAt=None, actualAmount=None,
                      refundAmount=None, splitDetail=None)
         live_meter(order, min(0.8, cutoff_kwh(order)), settings["batteryCapacityKwh"])
         if mode == "wallet":
             self.transact(uid, "charge_freeze", prepaid, order["orderId"])
         gun.update(status="charging", currentSoc=order["currentSoc"])
+        self.charge_sessions[gun["gunId"]] = order["orderId"]
         self.orders[order["orderId"]] = (uid, order)
         self.active[uid] = (order, gun, monotonic())
         return {"order": order}
@@ -323,6 +372,7 @@ class State:
             if order["payMode"] == "wallet" and order["refundAmount"] > 0:
                 self.transact(uid, "charge_refund", order["refundAmount"], order["orderId"])
             gun.update(status="idle", currentSoc=None)
+            del self.charge_sessions[gun["gunId"]]
             del self.active[uid]
 
     def advance_all(self):
@@ -340,11 +390,125 @@ class State:
         self.advance(uid, stop=True)
         return {"order": order}
 
+    def rate_station(self, uid, oid, body):
+        if oid not in self.orders:
+            raise ApiError(404, "订单不存在")
+        owner, order = self.orders[oid]
+        if owner != uid:
+            raise ApiError(403, "只能评价自己的订单")
+        if order["status"] != "completed" or "review" in order:
+            raise ApiError(409, "仅限已结算且未评价的订单")
+        rating, comment = body.get("rating"), body.get("comment", "")
+        if type(rating) is not int or not 1 <= rating <= 5:
+            raise ApiError(400, "请选择 1 至 5 星")
+        if not isinstance(comment, str) or len(comment) > 200:
+            raise ApiError(400, "评价内容不能超过 200 个字")
+        review = dict(rating=rating, comment=comment.strip(), createdAt=stamp(), sample=False)
+        order["review"] = review
+        sid = order["stationId"]
+        self.reviews[sid][uuid4().hex] = review
+        self.review_versions[sid] = uuid4().hex
+        return {"review": review}
+
+    def check_manager(self, user, sid):
+        require_role(user, "hq_admin", "merchant")
+        check_owner(user, self.station(sid))
+
+    def station_guide(self, user, sid, body=None):
+        self.check_manager(user, sid)
+        current = self.guides[sid]
+        if body is not None:
+            if body.get("version") != current["version"]:
+                raise ApiError(409, "场站资料已更新，请重新打开后编辑")
+            try:
+                draft, uploads = edited_guide(current, body)
+            except ValueError as exc:
+                raise ApiError(400, str(exc)) from None
+            self.photos.update(uploads)
+            self.guides[sid] = draft
+            for url in current["photos"].values():
+                if url not in draft["photos"].values():
+                    del self.photos[url]
+        return {"guide": self.guides[sid]}
+
+    def station_reviews(self, sid, user=None):
+        if user is not None:
+            self.check_manager(user, sid)
+        else:
+            self.station(sid)
+        reviews = self.reviews[sid]
+        rows = [dict(row, reviewId=rid) if user else row for rid, row in reversed(reviews.items())]
+        return dict(reviews=rows, rating=average_rating(reviews), version=self.review_versions[sid])
+
+    def reply_review(self, user, sid, rid, body):
+        self.check_manager(user, sid)
+        row = self.reviews[sid].get(rid)
+        if row is None:
+            raise ApiError(404, "该场站没有这条评价")
+        text = body.get("text")
+        if not isinstance(text, str) or not 1 <= len(text.strip()) <= 300:
+            raise ApiError(400, "回复内容须为 1 至 300 字")
+        # 同一条评价允许商家与平台分别回应，身份从会话取得。
+        role = user["role"]
+        replies = row.get("replies", [])
+        old = next((r for r in replies if r["role"] == role), None)
+        if body.get("previous", "") != (old["text"] if old else ""):
+            raise ApiError(409, "回复已被更新，请重新打开评价")
+        reply = dict(role=role, text=text.strip(), updatedAt=stamp())
+        row["replies"] = [r for r in replies if r["role"] != role] + [reply]
+        self.review_versions[sid] = uuid4().hex
+        return {"reply": reply}
+
+    def energy(self, user, query):
+        require_role(user, "hq_admin", "merchant")
+        period = query.get("period", ["history"])[0]
+        sid = query.get("stationId", [""])[0]
+        if sid:
+            check_owner(user, self.station(sid))
+        if period not in ("history", "month", "day"):
+            raise ApiError(400, "请选择历史、月或日统计")
+        selected = query.get("date", [""])[0]
+        if period == "history":
+            if selected:
+                raise ApiError(400, "全部历史无需指定日期")
+        else:
+            width = 7 if period == "month" else 10
+            selected = selected or stamp()[:width]
+            day = selected + "-01" if period == "month" else selected
+            try:
+                if date.fromisoformat(day).isoformat() != day:
+                    raise ValueError
+            except ValueError:
+                raise ApiError(400, "请选择有效的月份或日期") from None
+        return energy_report(self, user, period, selected, sid)
+
+    def stop_gun(self, user, gid, body):
+        require_role(user, "hq_admin", "merchant")
+        station = self.station(gid.partition("_g")[0])
+        check_owner(user, station)
+        gun = find(station["guns"], "gunId", gid)
+        if gun["status"] != "charging":
+            raise ApiError(409, "该枪已不在充电，请刷新场站")
+        session_id = required(body, "expectedSessionId")
+        if session_id != self.charge_sessions[gid]:
+            raise ApiError(409, "充电会话已变更，请重新确认枪口")
+        if session_id in self.orders:
+            owner, order = self.orders[session_id]
+            self.stop(owner, session_id)
+            order["stoppedByRole"] = user["role"]
+            return dict(gunId=gid, status="idle", orderId=session_id, kwh=order["kwh"],
+                        actualAmount=order["actualAmount"], refundAmount=order["refundAmount"])
+        # 预置车辆只演示占用，不生成不存在的交易和资金流水。
+        gun.update(status="idle", currentSoc=None)
+        del self.charge_sessions[gid]
+        return dict(gunId=gid, status="idle", orderId=None)
+
     def customer_state(self, uid):
         if uid in self.active:
             self.advance(uid)
         history = [o for owner, o in reversed(self.orders.values()) if owner == uid]
-        return dict(activeQueue=self.active_queue(uid), orders=history,
+        return dict(activeQueue=self.active_queue(uid), orders=history, today=stamp()[:10],
+                    profile=self.profiles[uid],
                     wallet=self.wallets[uid], settings=self.settings[uid],
                     activeOrder=self.active[uid][0] if uid in self.active else None)
 
@@ -353,9 +517,18 @@ class State:
         station = self.station(sid)
         check_owner(user, station)
         elec = money(body, "elecPrice", 10)
-        service = money(body, "servicePrice", 10)
-        station.update(tariff(station["periodLabel"], elec, service))
-        return station_view(station)
+        rates = station["rates"]
+        changes = {}
+        for field, kind in (("servicePrice", "fast"), ("fastServicePrice", "fast"),
+                            ("slowServicePrice", "slow")):
+            if field in body:
+                if rates[kind] is None:
+                    raise ApiError(400, "本站无慢充枪")
+                changes[kind] = money(body, field, 10)
+        current = current_period()
+        rates["electricity"][current[0]] = elec
+        rates.update(changes)
+        return station_view(station, current=current)
 
     def open_job(self, gun):
         return next((job for job in self.jobs if job["gunId"] == gun["gunId"]
