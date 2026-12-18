@@ -3,6 +3,7 @@
 import argparse
 import json
 import mimetypes
+import os
 import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -211,7 +212,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class ExclusiveHTTPServer(ThreadingHTTPServer):
-    allow_reuse_address = False
+    allow_reuse_address = os.name != "nt"
 
 
 def create_server(host: str = "127.0.0.1", port: int = 0):
@@ -222,9 +223,10 @@ def create_server(host: str = "127.0.0.1", port: int = 0):
 
 
 if __name__ == "__main__":
+    env_port = os.environ.get("PORT")
     parser = argparse.ArgumentParser(description="穗开充电 · 广州公共充电与清分平台 Demo")
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--host", default="0.0.0.0" if env_port else "127.0.0.1")
+    parser.add_argument("--port", type=int, default=int(env_port) if env_port else 8765)
     args = parser.parse_args()
     try:
         httpd = create_server(args.host, args.port)
