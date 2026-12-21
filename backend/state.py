@@ -6,12 +6,13 @@ from math import isfinite
 from time import monotonic
 from uuid import uuid4
 
+from . import ai_engine as ai
 from .guide import average_rating, edited_guide, initial_guides, initial_reviews, opening
 from .ledger import (cutoff_kwh, dec, initial_ledger, live_meter, rmb_dec, settle,
                      stamp, subledger, target_kwh, withdrawal)
 from .power import gun_view
-from .seed import ACCOUNTS, BALANCES, current_period, customer_settings, make_stations, tariff
-from .views import PRICE_FIELDS, TARIFF_FIELDS, energy_report, ops_job, ops_gun, station_view
+from .seed import ACCOUNTS, BALANCES, DISTRICT_CODES, current_period, customer_settings, make_stations, tariff
+from .views import PRICE_FIELDS, TARIFF_FIELDS, energy_report, ops_job, ops_gun, public_stations, station_view
 
 
 class ApiError(Exception):
@@ -80,6 +81,9 @@ class State:
                          for _, u in ACCOUNTS.values() if u["role"] == "customer"}
         self.settings = {u["id"]: customer_settings(u["plateNumber"], u["id"])
                          for _, u in ACCOUNTS.values() if u["role"] == "customer"}
+        self.habits = {uid: dict(completed=False, preferredDistricts=["天河区"], usualTimeSlot="evening",
+                                 priority="cheapest", usualKwh=40, preferredChargeType="fast", updatedAt=None)
+                       for uid in self.settings}
         for session in self.sessions.values():
             user = session["user"]
             if user["role"] == "customer":
@@ -440,11 +444,15 @@ class State:
         rows = [dict(row, reviewId=rid) if user else row for rid, row in reversed(reviews.items())]
         return dict(reviews=rows, rating=average_rating(reviews), version=self.review_versions[sid])
 
-    def reply_review(self, user, sid, rid, body):
+    def managed_review(self, user, sid, rid):
         self.check_manager(user, sid)
         row = self.reviews[sid].get(rid)
         if row is None:
             raise ApiError(404, "该场站没有这条评价")
+        return row
+
+    def reply_review(self, user, sid, rid, body):
+        row = self.managed_review(user, sid, rid)
         text = body.get("text")
         if not isinstance(text, str) or not 1 <= len(text.strip()) <= 300:
             raise ApiError(400, "回复内容须为 1 至 300 字")
@@ -503,12 +511,29 @@ class State:
         del self.charge_sessions[gid]
         return dict(gunId=gid, status="idle", orderId=None)
 
+    def customer_advice(self, uid):
+        completed = [o for owner, o in self.orders.values() if owner == uid and o["status"] == "completed"]
+        return ai.customer_advice(self.habits[uid], completed, public_stations(self, "all", "")["stations"])
+
+    def save_habits(self, uid, body):
+        areas, slot, priority, units, kind = (body.get(k) for k in (
+            "preferredDistricts", "usualTimeSlot", "priority", "usualKwh", "preferredChargeType"))
+        if (not isinstance(areas, list) or not 1 <= len(areas) <= 3 or
+                any(not isinstance(a, str) or a not in DISTRICT_CODES for a in areas) or
+                slot not in ai.SLOTS or priority not in ai.PRIORITIES or
+                type(units) is not int or not 10 <= units <= 120 or kind not in ("fast", "slow", "any")):
+            raise ApiError(400, "请检查常去区域、时段、偏好和单次电量")
+        self.habits[uid] = dict(completed=True, preferredDistricts=list(dict.fromkeys(areas)),
+                                usualTimeSlot=slot, priority=priority, usualKwh=units,
+                                preferredChargeType=kind, updatedAt=stamp())
+        return self.customer_advice(uid)
+
     def customer_state(self, uid):
         if uid in self.active:
             self.advance(uid)
         history = [o for owner, o in reversed(self.orders.values()) if owner == uid]
         return dict(activeQueue=self.active_queue(uid), orders=history, today=stamp()[:10],
-                    profile=self.profiles[uid],
+                    profile=self.profiles[uid], **self.customer_advice(uid),
                     wallet=self.wallets[uid], settings=self.settings[uid],
                     activeOrder=self.active[uid][0] if uid in self.active else None)
 
@@ -547,7 +572,11 @@ class State:
             raise ApiError(409, "充电中的枪不能锁定")
         job = self.open_job(gun)
         if job is None:
-            job = dict(woId=uuid4().hex, stationId=station["id"], stationName=station["name"],
+            # 避免随机十六进制工单号偶然包含运维响应禁止的 fee 字样。
+            wid = uuid4().hex
+            while "fee" in wid:
+                wid = uuid4().hex
+            job = dict(woId=wid, stationId=station["id"], stationName=station["name"],
                        gunId=gun["gunId"], gunLabel=gun["label"], status="pending",
                        assignee=None, createdAt=stamp(), resolvedNote=None,
                        faultReason=reason, suggestAction=suggestion(reason))
@@ -556,6 +585,7 @@ class State:
         elif job["status"] == "pending":
             job.update(faultReason=reason, suggestAction=suggestion(reason))
             gun.update(status="fault", faultReason=reason, currentSoc=None)
+        job["aiDiagnosis"] = ai.diagnosis(job["faultReason"])
         return job
 
     @staticmethod

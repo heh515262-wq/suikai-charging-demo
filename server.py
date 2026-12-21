@@ -11,7 +11,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 from urllib.request import urlopen
 
-from backend.state import ApiError, State, require_role
+from backend import ai_engine
+from backend.state import ApiError, State, require_role, required
 from backend.views import dashboard, public_stations
 
 
@@ -31,8 +32,14 @@ def route(state, method, path, query, authorization, body):
     scheme, _, token = authorization.partition(" ")
     session = state.sessions.get(token)
     reviews = re.fullmatch(r"/api/stations/([^/]+)/reviews", path)
-    if (path in ("/api/scan", "/api/stations") or reviews) and session:
+    if (path in ("/api/scan", "/api/stations", "/api/customer/assistant") or reviews) and session:
         require_role(session["user"], "customer")
+    if method == "POST" and path == "/api/customer/assistant":
+        question = required(body, "query")
+        if len(question) > 120:
+            raise ApiError(400, "问题请控制在 120 字以内")
+        habit = state.habits[session["user"]["id"]] if session and scheme.lower() == "bearer" else None
+        return ai_engine.assistant(question, public_stations(state, "all", "")["stations"], habit)
     if method == "GET" and reviews:
         return state.station_reviews(reviews[1])
     if method == "GET" and path == "/api/scan":
@@ -69,8 +76,11 @@ def route(state, method, path, query, authorization, body):
             return state.station_guide(user, station_path[1], body if method == "POST" else None)
         if station_path and station_path[2] == "reviews" and method == "GET":
             return state.station_reviews(station_path[1], user)
-        reply = re.fullmatch(r"/api/enterprise/stations/([^/]+)/reviews/([^/]+)/reply", path)
+        reply = re.fullmatch(r"/api/enterprise/stations/([^/]+)/reviews/([^/]+)/(reply|ai-draft)", path)
         if reply and method == "POST":
+            if reply[3] == "ai-draft":
+                row = state.managed_review(user, reply[1], reply[2])
+                return {"draft": ai_engine.review_draft(row, user["role"])}
             return state.reply_review(user, reply[1], reply[2], body)
 
     if method == "GET":
@@ -82,6 +92,8 @@ def route(state, method, path, query, authorization, body):
             return state.customer_state(user["id"])
         if path == "/api/enterprise/dashboard":
             return dashboard(state, user)
+        if path == "/api/enterprise/ai-insights":
+            return ai_engine.collect_stats(state, dashboard(state, user))
         if path == "/api/enterprise/energy":
             return state.energy(user, query)
     if method == "POST":
@@ -104,6 +116,8 @@ def route(state, method, path, query, authorization, body):
             return state.update_settings(user, body)
         if path == "/api/customer/profile":
             return state.update_profile(user, body)
+        if path == "/api/customer/habits":
+            return state.save_habits(user["id"], body)
         if path == "/api/customer/report-fault":
             return state.report_fault(body)
         match = re.fullmatch(r"/api/orders/([^/]+)/review", path)
@@ -132,7 +146,7 @@ def encode(payload):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "SuikaiCharging/3.3"
+    server_version = "SuikaiCharging/4.0"
 
     def send_bytes(self, status, content, mime="application/json; charset=utf-8"):
         self.send_response(status)
@@ -199,9 +213,13 @@ class Handler(BaseHTTPRequestHandler):
             body = self.read_body() if self.command == "POST" else {}
             query = parse_qs(url.query)
             authorization = self.headers.get("Authorization", "")
-            # 锁内完成鉴权、变更和序列化，锁外收发网络数据。
+            # 洞察是独立统计快照，外部摘要请求不能占用业务锁。
             with LOCK:
                 result = route(self.server.state, self.command, path, query, authorization, body)
+                if path != "/api/enterprise/ai-insights":
+                    content = encode({"ok": True, "data": result})
+            if path == "/api/enterprise/ai-insights":
+                result = ai_engine.insights(result)
                 content = encode({"ok": True, "data": result})
             self.send_bytes(200, content)
         except ApiError as exc:
@@ -234,11 +252,11 @@ if __name__ == "__main__":
         probe_host = "127.0.0.1" if args.host in ("0.0.0.0", "") else args.host
         try:
             with urlopen(f"http://{probe_host}:{args.port}/", timeout=1.5) as resp:
-                ok_v3 = resp.status == 200 and resp.headers.get("Server", "").startswith(Handler.server_version + " ")
+                ok_v4 = resp.status == 200 and resp.headers.get("Server", "").startswith(Handler.server_version + " ")
         except Exception:
-            ok_v3 = False
-        if ok_v3:
-            print(f"穗开充电 V3 已在运行中，请直接在浏览器访问 http://{probe_host}:{args.port}", flush=True)
+            ok_v4 = False
+        if ok_v4:
+            print(f"穗开充电 V4 已在运行中，请直接在浏览器访问 http://{probe_host}:{args.port}", flush=True)
             raise SystemExit(0)
         print(
             f"端口 {args.port} 已被旧版演示窗口或其他程序占用！请先关闭旧的黑色命令行窗口后再重新双击启动。",

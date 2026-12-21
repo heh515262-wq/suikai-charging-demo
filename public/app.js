@@ -8,6 +8,8 @@ const escapeHtml = v => String(v ?? "").replace(/[&<>"']/g, c => ({
 const money = n => "¥" + n.toFixed(2);
 const kw = n => n.toFixed(1) + " kW";
 const icons = {
+  mic:"M9 5a3 3 0 1 1 6 0v6a3 3 0 1 1-6 0ZM5 10v1a7 7 0 0 0 14 0v-1M12 18v4m-4 0h8",
+  spark:"M10 4l2.5 7L19 13l-6.5 2L10 22l-2.5-7L1 13l6.5-2ZM19 2v6m-3-3h6",
   star:"M12 2l3.1 6.3 7 .99-5.05 4.94 1.2 6.97L12 17.9l-6.25 3.3 1.2-6.97L1.9 9.29l7-.99Z",
   photo:"M3 4h18v16H3ZM3 16l5-5 5 5 3-3 5 5M15 8a1.5 1.5 0 1 0 3 0 1.5 1.5 0 1 0-3 0",
   clock:"M12 2a10 10 0 1 0 0 20 10 10 0 1 0 0-20M12 6v6l4 2",
@@ -50,6 +52,8 @@ const icon = name => `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><
 $$("[data-icon]").forEach(el => el.innerHTML = icon(el.dataset.icon));
 const tag = (text, color = "") => `<span class="tag ${color}">${text}</span>`;
 const actionIcons = {
+  habits:"settings",skipHabits:"close",ask:"search",example:"mic",draft:"spark",aiPrice:"settings",
+  locateStation:"pin",document:"receipt",exportStats:"download",amount:"bolt",listen:"mic",find:"map",
   editGuide:"photo", manageReviews:"star", reply:"back", refreshReviews:"refresh", removePhoto:"close",
   profile:"user", report:"energy", rate:"star", reviews:"star", guide:"photo", exportBill:"download",
   account:"user",loginGun:"user",logout:"logout",close:"close",dismiss:"close",home:"refresh",locate:"focus",
@@ -58,7 +62,7 @@ const actionIcons = {
   revoke:"logout",diagnose:"wrench",unlock:"check",accept:"check",resolve:"wrench",price:"settings",
   withdraw:"wallet",approve:"check",reject:"close",health:"grid",period:"energy",drill:"arrow"
 };
-const tabIcons = {map:"map",stations:"shop",power:"bolt",energy:"energy",jobs:"wrench",ledger:"wallet"};
+const tabIcons = {map:"map",ai:"spark",stations:"shop",power:"bolt",energy:"energy",jobs:"wrench",ledger:"wallet"};
 const button = (action, label, value = "", style = "") =>
   `<button type="button" data-do="${action}" data-value="${escapeHtml(value)}" class="${style}">${label.startsWith("<i>") || label.startsWith("<svg") ? "" :
     icon(action === "tab" ? tabIcons[value] : actionIcons[action] || action)}${label}</button>`;
@@ -95,6 +99,7 @@ function toast(p, message) {
   p.timer = setTimeout(() => el.hidden = true, 2600);
 }
 function close(p) {
+  if (p === car && p.dialog === "assistant") aiUI.stopListening();
   $(".shade", p.root).hidden = true;
   $(".sheet", p.root).replaceChildren();
   p.dialog = "";
@@ -170,11 +175,18 @@ async function readPortal(p, force = false) {
   p.reading = seq;
   try {
     const query = p === ent && p.tab === "energy" ? p.energyQuery : null;
-    const [data, report] = await Promise.all([
+    const aiPage = p === ent && p.tab === "ai";
+    const refreshAi = aiPage && (force || !p.data?.insights || Date.now() >= p.nextReport);
+    const [data, report, insights] = await Promise.all([
       api(p.path, token),
-      query ? api("/api/enterprise/energy?" + new URLSearchParams(query), token) : null
+      query ? api("/api/enterprise/energy?" + new URLSearchParams(query), token) : null,
+      refreshAi ? api("/api/enterprise/ai-insights", token) : null
     ]);
     if (!current()) return;
+    if (aiPage && p.tab === "ai") {
+      data.insights = insights || p.data?.insights;
+      if (insights) p.nextReport = Date.now() + 60000;
+    }
     if (report && p.tab === "energy") data.energy = report;
     if (p === ent && data.roleView !== p.user.role) return setSession(p, "", null);
     const prev = p.data?.activeOrder?.orderId;
@@ -214,6 +226,8 @@ function login(p, username, password) {
     if (resume && p.data) {
       const gun = await api("/api/scan?code=" + encodeURIComponent(resume));
       if (current() && p.token === result.token) confirmGun(gun);
+    } else if (p === car && p.data && current()) {
+      aiUI.promptHabits();
     }
     if (old) await api("/api/auth/logout", old, {}).catch(() => {});
   });
@@ -270,7 +284,7 @@ $("#reset").onclick = () => {
 function view(mode) {
   $("#stage").dataset.view = mode;
   $$("[data-view]", $("#views")).forEach(b => b.classList.toggle("on", b.dataset.view === mode));
-  if (mode === "enterprise" && car.dialog === "scan") close(car);
+  if (mode === "enterprise" && ["scan","assistant"].includes(car.dialog)) close(car);
 }
 $("#views").onclick = e => { const mode = e.target.closest("button")?.dataset.view; if (mode) view(mode); };
 if (matchMedia("(max-width: 920px)").matches) view("customer");
@@ -357,7 +371,7 @@ function createMap(p, root) {
     if (!s) return paint(card, "");
     const head = '<div class="between"><h3>' + s.name + '</h3>' + button("dismiss","关闭") + '</div>';
     const faults = s.guns.filter(g => g.status === "fault");
-    paint(card, head + (customer ?
+    paint(card, head + aiUI.peakTag(s) + (customer ?
       `<small>${s.address}</small><b>${gunCounts(s).text}</b>
         <div class="between wrap">${priceSummary(s)}<span>${s.guide?.isOpen === false ? s.guide.hours : "排队 " + s.queueCount + " 车"}</span></div>
         ${button("station","查看场站",s.id,"primary")}` :
@@ -545,13 +559,14 @@ async function loadStations() {
     if (seq !== stationSeq) return;
     $("#sync").textContent = "实时同步";
     stations = (all || data).stations;
+    aiUI.recommend();
     car.visible = data.stations;
     car.map.update(car.visible);
     const list = nearest ? [...car.visible].sort((a,b) => a.distanceKm - b.distanceKm) : car.visible;
     paint($("#stations"), list.map(s => `<button class="station card stack" data-do="station" data-value="${s.id}">
       <div><h3>${icon("pin")}${s.name}</h3><small>${s.distanceKm} km · ${s.guide ? openingLabel(s.guide) + " · " : ""}${s.address}</small></div>
       ${priceSummary(s)}
-      <div class="row wrap">${tag("快充 " + s.freeFastGuns + "/" + s.totalFastGuns)}
+      <div class="row wrap">${aiUI.peakTag(s)}${tag("快充 " + s.freeFastGuns + "/" + s.totalFastGuns)}
       ${s.totalSlowGuns ? tag("慢充 " + s.freeSlowGuns + "/" + s.totalSlowGuns, "blue") : ""}
       ${s.freeTotalGuns ? "" : tag(`排 ${s.queueCount} 车 · ${s.estimatedWaitMinutes} 分钟`, "gold")}
       <small>${s.parkingRule}</small><span class="station-more">详情 ${icon("arrow")}</span></div></button>`).join("") || empty("未找到场站"));
@@ -732,6 +747,7 @@ function stationSheet(id, refresh = false) {
   const own = car.data?.activeQueue?.stationId === id;
   const closed = s.guide?.isOpen === false;
   paint(details, `<small>${s.address}</small>
+    ${aiUI.diversion(s)}
     ${liveTariff([s.fastPricing,s.slowPricing].filter(Boolean), car.tariffType)}
     ${stationLinks(s)}
     <div class="between"><h4>${icon("plug")} 站内枪口</h4>${tag(s.parkingRule, "blue")}</div>
@@ -867,6 +883,7 @@ function account(resume = "") {
 }
 function renderCustomer() {
   const d = car.data, order = d?.activeOrder, q = d?.activeQueue;
+  aiUI.recommend();
   car.map.update(car.visible || []);
   $("#account").innerHTML = icon(d?.profile?.avatar || "user") + (d ? escapeHtml(car.user.displayName) + " · " + escapeHtml(d.settings.plateNumber) : "车主登录");
   $("#sticky").hidden = (!order && !q) || car.tab === "active";
@@ -899,6 +916,7 @@ function renderCustomer() {
       </button>
       <button class="annual-link" data-do="report" data-value="year">年度报告 ${icon("arrow")}</button>
     </section>
+    ${aiUI.habitCard(d.habitProfile)}
     <button data-do="settings" class="card between"><b>${icon("settings")} 设置中心</b><span>车辆、支付与安全 ›</span></button>
     <div class="between"><h3>最近账单</h3>${button("report","全部账单","all","text-link")}</div>
     ${bills.map(billButton).join("") || '<small>订单结算后，可在这里查看明细并评价场站。</small>'}
@@ -962,7 +980,8 @@ function renderReport() {
     return month ? `<div class="usage-row">${content}</div>` :
       `<button class="usage-row" data-do="report" data-value="${g.key}">${content}</button>`;
   }).join("");
-  paint(root,`<div class="segment report-nav">${tabs.map(([name,active,value]) =>
+  paint(root,`${month && period === today.slice(0,7) ? aiUI.monthly(car.data.monthlyAiInsight) : ""}
+    <div class="segment report-nav">${tabs.map(([name,active,value]) =>
     `<button data-do="report" data-value="${active ? "resume" : value}" class="${active ? "on" : ""}" aria-pressed="${active}">${name}</button>`).join("")}</div>
     ${period ? `<select aria-label="选择${month ? "月份" : "年份"}" id="period-picker">
       ${[...dates].sort().reverse().map(k => `<option value="${k}" ${k===period ? "selected" : ""}>${k.replace("-"," 年 ")} ${month ? "月" : "年"}</option>`).join("")}</select>` : ""}
@@ -1073,7 +1092,7 @@ function settings() {
       <label>地图默认图层<select name="defaultMapStyle">
         <option value="standard">标准日间</option><option value="muted" ${s.defaultMapStyle === "muted" ? "selected" : ""}>柔和专注</option>
       </select></label>
-      ${button("clear","清除本地缓存")}${line("关于穗开充电","v3.3")}
+      ${button("clear","清除本地缓存")}${line("关于穗开充电","V4")}
     </section>
     <button class="primary">${icon("check")}保存设置</button></form>
     <div id="security" hidden></div>`);
@@ -1147,7 +1166,7 @@ function renderEnterprise() {
     ent.map.update([]);
     paint($("#alarms"), "");
     paint($("#health-filters"), "");
-    for (const id of ["desk-head","kpis","tabs","content"]) paint($("#" + id), "");
+    for (const id of ["desk-head","kpis","tabs","content","page-hint"]) paint($("#" + id), "");
     return;
   }
   const {roleView: role, metrics: m} = d;
@@ -1169,15 +1188,23 @@ function renderEnterprise() {
     metric("负载率", m.loadPercent.toFixed(1) + "%", `<i class="ring" style="--load:${m.loadPercent}%"></i>在充 ${m.chargingGuns} 枪`) +
     metric(`${m.stationCount} 站 · ${m.totalGuns} 枪`, "空闲 " + m.idleGuns, `排队 ${m.totalQueuingCars} 车 · 故障 ${m.faultGuns} 枪`) +
     metric(hq ? "累计实收" : "可提现余额", money(hq ? m.escrowTotalAmount : m.merchantAvailableBalance), `已清分 ${m.orderCount} 笔`));
-  const tabs = [["map",role === "merchant" ? "场站地图" : "全网地图"],["stations","场站管理"]];
-  if (!ops) tabs.push(["power","实时功率"],["energy","电量与电费"]);
-  tabs.push(["jobs",`维修工单 · ${m.openWorkOrderCount}`]);
-  if (!ops) tabs.push(["ledger","清分与提现"]);
-  paint($("#tabs"), tabs.map(([id,name]) => button("tab",name,id,ent.tab === id ? "on" : "")).join(""));
+  const tabs = [
+    ["map",role === "merchant" ? "场站地图" : "全网地图","点地图上的场站，查看空闲枪口、故障和预计高峰。"],
+    ["ai",hq ? "AI 决策" : ops ? "AI 巡检" : "AI 经营",
+      hq ? "查看全网高峰、加桩和巡检建议，下载运营汇总文档。" :
+      ops ? "查看繁忙时段和常见故障，按位置安排巡检和备件。" : "查看名下场站的高峰、加桩、调价和评价建议。"],
+    ["stations","场站管理",ops ? "查看枪口状态，锁定故障枪或恢复使用。" : "管理枪口、营业时间、价格和车主评价。"]
+  ];
+  if (!ops) tabs.push(["power","实时功率","查看各站负载和每把枪的实时读数。"],
+    ["energy","电量电费","按场站和日期查询已结算订单的用电量与电费。"]);
+  tabs.push(["jobs","维修工单",role === "merchant" ? "查看故障原因、排查建议和维修进度。" : "查看故障诊断，接单并记录维修结果。",m.openWorkOrderCount]);
+  if (!ops) tabs.push(["ledger","清分提现",hq ? "核对各方分账，审批商家提现申请。" : "核对分账明细，申请提现并查看进度。",m.pendingWithdrawalCount]);
+  paint($("#tabs"), tabs.map(([id,name,,n]) => button("tab",name + (n ? `<span>${n}</span>` : ""),id,ent.tab === id ? "on" : "")).join(""));
+  paint($("#page-hint"),tabs.find(([id]) => id === ent.tab)[2]);
   if (ent.tab === "map") return overview(d);
   const area = $("#content");
   const scrolls = $$(".table-wrap",area).map(el => el.scrollLeft);
-  const pages = {stations: stationCards, jobs: jobsPage};
+  const pages = {stations: stationCards, jobs: jobsPage, ai: aiUI.report};
   if (!ops) Object.assign(pages, {power: powerPage, energy: energyPage, ledger: ledgerPage});
   const sid = ent.focusStation;
   const scoped = sid ? {...d, stations:d.stations.filter(s => s.id === sid),
@@ -1196,6 +1223,7 @@ function stationCards({stations, roleView}) {
     </div>
     ${roleView !== "ops" && s.management ? managementRow(s) : ""}
     <div class="row wrap stats">
+      ${aiUI.peakTag(s)}
       ${roleView === "ops" ? "" : tag(kw(s.totalLivePowerKw), "blue")}<span>闲 ${s.freeTotalGuns} / ${s.totalGuns}</span>
       <span>在充 ${s.chargingGuns}</span><span>排队 ${s.queueCount}</span><span>故障 ${s.faultGuns}</span>
       <small>${roleView === "ops" ? s.address : s.merchantName}</small>
@@ -1276,6 +1304,7 @@ function jobsPage({workOrders,roleView}) {
     <div class="between wrap"><h3>${j.stationName} · ${j.gunLabel}</h3>
     ${j.status === "pending" ? tag("待接单","gold") : j.status === "in_progress" ? tag("检修中","blue") : tag("已办结")}</div>
     <b>${escapeHtml(j.faultReason)}</b>
+    ${aiUI.diagnosis(j.aiDiagnosis)}
     <details><summary>排查建议</summary>${escapeHtml(j.suggestAction)}</details>
     <div class="between wrap"><small>${j.createdAt} · ${j.assignee || "待分配"}</small>
     ${j.status === "resolved" ? escapeHtml(j.resolvedNote) : roleView === "merchant" ? "" :
@@ -1307,6 +1336,13 @@ function ledgerPage({roleView,clearingLedger: l, metrics: m}) {
 const enterprise = "/api/enterprise";
 function customerAction(action, value) {
   switch (action) {
+    case "habits": return aiUI.habits();
+    case "skipHabits": return aiUI.skipHabits();
+    case "amount": return $("#habit-units").value = value;
+    case "assistant": return aiUI.openAssistant();
+    case "listen": return aiUI.listen();
+    case "example": return aiUI.ask("帮我找天河附近免费停车不排队的快充站");
+    case "ask": return aiUI.ask(value);
     case "mine": case "active": case "find": return customerTab(action);
     case "password": return security("<h3>修改密码</h3>" + passwordForm());
     case "back": return security();
@@ -1367,7 +1403,7 @@ function enterpriseSettings() {
     ${button("password","修改密码") + button("devices","登录设备管理")}
     <h4>通用</h4>
     ${button("clear","重置地图与筛选")}
-    ${line("关于穗开充电","企业端 V3")}
+    ${line("关于穗开充电","企业端 V4")}
     ${button("logout","退出登录","","danger")}
   </div>`);
 }
@@ -1378,6 +1414,17 @@ function enterpriseAction(action, value) {
   const d = ent.data;
   if (!d) return;
   switch (action) {
+    case "document": return aiUI.previewDoc(d.insights.summaryDoc);
+    case "exportStats": return aiUI.download(d.insights.summaryDoc,value);
+    case "aiPrice": return aiUI.suggestPrice(value);
+    case "draft": return draftReply();
+    case "locateStation":
+      ent.filter = "all";
+      ent.tab = "map";
+      ent.focusStation = null;
+      renderEnterprise();
+      ent.map.reset();
+      return ent.map.action("select",value);
     case "editGuide": return editGuide(value);
     case "removePhoto": return removeGuidePhoto(value);
     case "manageReviews": return manageReviews(value);
@@ -1438,11 +1485,12 @@ function enterpriseAction(action, value) {
       break;
     case "tab":
       ent.focusStation = null;
-      if (d.roleView === "ops" && !["map","stations","jobs"].includes(value)) return;
+      if (d.roleView === "ops" && !["map","ai","stations","jobs"].includes(value)) return;
       if (value === "energy") return showEnergy(ent.energyQuery || {period:"history"});
       ent.tab = value;
       renderEnterprise();
       $("#content").scrollTop = 0;
+      if (value === "ai") readPortal(ent,true);
       break;
     case "price": return editPrice(value);
     case "lock": case "resolve": {
@@ -1471,6 +1519,8 @@ function handleForm(p, form) {
   const fields = Object.fromEntries(new FormData(form));
   const {id} = form.dataset;
   switch (form.dataset.form) {
+    case "habits": return aiUI.saveHabits(form);
+    case "assistant": return aiUI.ask(fields.query);
     case "login": return login(p, fields.username.trim(), fields.password);
     case "code": return identify(fields.code);
     case "profile":

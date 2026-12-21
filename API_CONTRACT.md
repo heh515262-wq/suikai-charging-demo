@@ -147,3 +147,111 @@
 - `POST /api/orders/start`：按所选枪口 `type` 锁定快充或慢充对应的实时 `elecPrice` 与 `servicePrice`，`expectedTotalPrice / expectedElecPrice / expectedServicePrice` 均对照该枪类型实时单价校验，订单对象附带 `chargeType`（`"fast" | "slow"`）与 `periodLabel`。
 - `POST /api/enterprise/stations/{stationId}/price`：输入 `{"elecPrice": ..., "fastServicePrice"?: ..., "servicePrice"?: ..., "slowServicePrice"?: ...}`（兼容旧字段 `servicePrice` 作为 `fastServicePrice` 别名），同步更新该站当前时段的共享电费及快/慢充服务费，不影响已在充订单锁定的单价。
 
+## 7. V4 AI 数据汇总分析、高峰预测分流、习惯问卷、语音帮助与企业左侧纵向导航约定
+
+### 7.1 向后兼容硬约束（既有契约与测试零破坏）
+- 严禁向 `GET /api/stations` 的 `summary`、`GET /api/scan` 顶层、车主 `settings` 对象、公开单条 `review` 对象、以及 `ops` 角色 `GET /api/enterprise/dashboard` 的 `metrics` 增加额外键，确保 V1–V3.1 全部既有断言 100% 原样通过。
+- `ops`（驻站运维）的所有接口响应（含 `GET /api/enterprise/dashboard`、工单操作、锁枪解锁、以及新增的 `GET /api/enterprise/ai-insights`）**严禁出现任何财务、价格、金额、货币符号、“元”字（注意避免“电源单元”“控制单元”等带“元”词汇，改用“电源模块”“控制模块”）、分时字段名（`periodLabel`/`timeRange`/`isCurrent`）以及实时功率/负载相关字段或字样（`livePowerKw`/`ratedCapacityKw`/`loadPercent`/`overload`/`voltageV`/`currentA`/`实时功率`/`负载率`/`功率`/`千瓦`/`kW`）**。
+
+### 7.2 场站高峰预测与分流标注 (`peakForecast`)
+- `GET /api/stations` 及 `GET /api/enterprise/dashboard` 的每个场站对象新增 `peakForecast`：
+  - 非运维视图（车主、总控、商家）：
+    ```json
+    {
+      "level": "high" | "medium" | "low",
+      "peakWindows": ["18:00-20:00"],
+      "isPeakNow": true,
+      "predictedQueueCars": 4,
+      "headline": "当前充电高峰 · 预计排队 4 车",
+      "diversionStationId": "st_01",
+      "diversionStationName": "天河体育中心超充站",
+      "diversionTip": "建议分流至天河体育中心超充站（空闲充足）或 20:00 后错峰充电"
+    }
+    ```
+  - 运维视图（`hardware_only=True`，纯车流与硬件巡检维度，不含任何价格/功率/“元”/`timeRange`/`overload` 字样）：
+    ```json
+    {
+      "level": "high" | "medium" | "low",
+      "peakWindows": ["18:00-20:00"],
+      "isPeakNow": true,
+      "predictedQueueCars": 4,
+      "headline": "18:00-20:00 车流繁忙"
+    }
+    ```
+- 商家视图中的 `diversionStationId` / `diversionStationName` 仅在同商家可见场站范围内推荐（跨商家时不暴露其他商家私有经营数据，可推荐错峰时段）。
+
+### 7.3 车主充电习惯问卷、个性化错峰推荐与月度 AI 省钱诊断
+- `GET /api/customer/state` 新增三个顶层字段（与 `settings` 并列，不改动 `settings` 结构）：
+  1. `habitProfile`：
+     ```json
+     {
+       "completed": false,
+       "preferredDistricts": ["天河区"],
+       "usualTimeSlot": "evening",
+       "priority": "cheapest",
+       "usualKwh": 40,
+       "preferredChargeType": "fast",
+       "updatedAt": null
+     }
+     ```
+     - `preferredDistricts`：1~3 个广州七区名称数组（`天河区`/`海珠区`/`白云区`/`番禺区`/`越秀区`/`荔湾区`/`黄埔区`）；
+     - `usualTimeSlot`：`"morning"`（07:00-11:00）| `"noon"`（11:00-15:00）| `"evening"`（17:00-21:00）| `"night"`（22:00-07:00）；
+     - `priority`：`"cheapest"`（省钱优先）| `"fastest"`（免排队快充）| `"free_parking"`（免费停车）；
+     - `usualKwh`：`10` 至 `120` 的整数（默认 `40`）；
+     - `preferredChargeType`：`"fast"` | `"slow"` | `"any"`。
+  2. `recommendation`：结合车主 `habitProfile`、本人历史已结算订单习惯、全网实时空闲/排队及广州分时电价计算的推荐策略：
+     ```json
+     {
+       "basedOnHabit": true,
+       "stationId": "st_01",
+       "stationName": "天河体育中心超充站",
+       "district": "天河区",
+       "recommendedTimeWindow": "现在前往（免排队）",
+       "recommendedChargeType": "fast",
+       "unitPrice": 1.10,
+       "estimatedSavingYuan": 12.00,
+       "waitMinutes": 0,
+       "reason": "按您天河区·省钱优先习惯推荐：当前空闲 6 枪免排队，比周边高峰排队站充 40 度预计省 ¥12.00"
+     }
+     ```
+  3. `monthlyAiInsight`：面向“我的 -> 充电统计与账单”的简明 AI 省钱诊断：
+     ```json
+     {
+       "headline": "错峰充电预计每月可省 ¥18.50",
+       "summary": "简明 2~3 句中文总结车主常去站点、常充时段度数与低谷/慢充省钱建议",
+       "potentialMonthlySavingYuan": 18.50,
+       "suggestedWindow": "00:00-08:00 低谷或 19:00 后平段"
+     }
+     ```
+- `POST /api/customer/habits`（仅限已登录 `customer`，未登录 `401`，企业角色 `403`，重置演示时恢复初始未填状态）：
+  - 校验上述 5 项问卷参数（非法参数返回 `400`），写入 `completed = True` 与 `updatedAt`，返回 `{"habitProfile": ..., "recommendation": ..., "monthlyAiInsight": ...}`。
+
+### 7.4 车主帮助与自然语言 / 语音找桩助手
+- `POST /api/customer/assistant`（支持游客与已登录 `customer` 访问；携带已登录企业角色令牌访问返回 `403`）：
+  - 输入：`{"query": "用户输入或语音转写的中文句子"}`（去除首尾空白后 1~120 字，为空或超长返回 `400`）。
+  - 能力：
+    1. **自然语言找桩意图 (`intent: "find_station"`)**：自动识别行政区（如天河/海珠/番禺等）、免费停车、不排队/空闲、低价/便宜/省钱、快充/慢充、配套设施（卫生间/餐饮/休息区/便利店/雨棚等）及营业中状态，结合车主习惯返回最多 3 座最匹配场站简要卡片 `matchedStations` 及简洁中文推荐说明 `answer`。
+    2. **平台使用帮助问答 (`intent: "help_faq"`)**：覆盖快慢充分时计价怎么看、预付冻结与多扣退差怎么退、排队取号规则、故障报修流程、发票与免密设置等高频问题，给出直白易懂的步骤回答 `answer`。
+  - 输出：`{"intent": "find_station" | "help_faq", "answer": "...", "matchedStations": [{"id", "name", "district", "distanceKm", "totalPrice", "slowTotalPrice", "freeFastGuns", "freeSlowGuns", "queueCount", "parkingRule", "highlight"}], "suggestedPrompts": [...]}`。
+
+### 7.5 企业端后台统计汇总文档、三角色 AI 洞察与评价回复草稿
+- **可选企业大模型接入钩子（默认离线可用）**：后端提供独立模块（如 `backend/ai_engine.py`），先把平台运行数据归集为结构化统计摘要与 Markdown 汇总文档，默认由内置确定性智能分析引擎秒级生成预测与建议；同时预留标准环境变量 `SUIKAI_LLM_API_URL`、`SUIKAI_LLM_API_KEY`、`SUIKAI_LLM_MODEL`（配置后可携带脱敏汇总文档请求兼容 OpenAI Chat Completions 的接口，超时或未配置自动无缝回退内置引擎）。
+- `GET /api/enterprise/ai-insights`（需企业登录：未登录 `401`，车主 `403`；按角色严格隔离）：
+  - **`hq_admin`（总控 `AI 决策`）**：返回全网 12 站经营与异常早报 `briefing`、全网高峰预测与跨站分流策略 `peakPredictions`、扩建与快慢桩配比建议 `deploymentAdvice`、故障类型与位置定时巡检报告 `faultReport`、车主问卷习惯统计 `habitStats`、大模型接入状态 `llmStatus`、以及完整结构化汇总数据文档 `summaryDoc`（含 `title`, `updatedAt`, `markdown`, `statsJson`）。
+  - **`merchant`（商家 `AI 经营`）**：**严格仅汇总本商家名下场站（5 站或 7 站）数据**，返回名下场站简报 `briefing`、高峰预测 `peakPredictions`、桩位扩建与快慢配比建议 `deploymentAdvice`、平谷服务费动态调价建议 `pricingAdvice`（含 `stationId`, `stationName`, `currentFastServicePrice`, `suggestedFastServicePrice`, `reason`）、名下车主评价痛点归因 `reviewInsights`、以及本商家范围汇总文档 `summaryDoc`；严禁包含其他商家站点或平台技术费总池数据。
+  - **`ops`（运维 `AI 巡检`）**：返回全网 12 站硬件健康简报 `briefing`、车流繁忙预警 `peakPredictions`、故障充电枪类型与位置定时检测报告 `faultReport`（按故障类型、多发位置、备件建议、预防巡检动作汇总）、以及纯硬件巡检汇总文档 `summaryDoc`；**全程严禁包含任何财务、电价、“元”、实时功率/负载字段或字样**。
+- **工单内嵌 AI 故障诊断**：`workOrders` 每条记录新增 `aiDiagnosis: {"category": "...", "suspectedPart": "...", "spareParts": "...", "preventiveTip": "..."}`（纯硬件词汇，严禁含数字金额、“元”、功率/`kW`/负载字样，确保 `ops` 角色直接复用也零敏感词泄露）。
+- **评价一键 AI 回复草稿**：`POST /api/enterprise/stations/{stationId}/reviews/{reviewId}/ai-draft`（仅限 `hq_admin` 与该站所属 `merchant`；`ops`、其他商家、车主返回 `403`，不存在返回 `404`）：按评价星级、内容关键词（如排队、价格、入口难找、故障、好评等）与当前角色身份生成礼貌得体、120 字以内的中文回复草稿 `{"draft": "..."}`，供前端一键填入回复框编辑发布。
+
+### 7.6 企业端左侧纵向导航栏与全局简洁易懂原则
+- **企业端左侧纵向导航（`#desk` 布局升级）**：
+  - `#desk-head` 保持在顶部；下方采用左右分栏 `.desk-body`：**左侧为纵向排列的功能选择栏 `<nav id="tabs" class="side-nav">`**（按钮从上到下竖着排，图标 + 4 字简明中文名称 + 待办角标，当前选中项高亮清晰），右侧 `.desk-main` 放置顶部指标卡 `#kpis` 及对应功能主视图（`#overview` 或 `#content`）。窄屏容器（`@container (max-width: 620px)`）下自动切换为顶部紧凑横向导航，保证双端同屏或小屏不挤占内容。
+  - 左侧纵向导航菜单名称统一采用一眼看懂的 4 字中文，且每个页面顶部配一句直白中文说明（不堆砌黑话）：
+    - 总控：`全网地图`、`AI 决策`、`场站管理`、`实时功率`、`电量电费`、`维修工单`、`清分提现`
+    - 商家：`场站地图`、`AI 经营`、`场站管理`、`实时功率`、`电量电费`、`维修工单`、`清分提现`
+    - 运维：`全网地图`、`AI 巡检`、`场站管理`、`维修工单`
+- **车主端简洁易用原则**：
+  - 不做悬浮遮挡气泡；`找桩` 页仅在搜索框下方或地图上方放 **1 条紧凑清晰的 AI 错峰推荐卡**（含一键去场站 + 习惯设置入口）；
+  - 车主端顶部栏右侧提供带图标与文字的 **`帮助/语音`** 按钮，点开抽屉支持浏览器麦克风语音输入（Web Speech API `zh-CN`）+ 模拟语音体验按钮 + 快捷问题标签 + 文字输入兜底。
+
+

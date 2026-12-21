@@ -3,10 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>穗开充电 · 广州公共充电与统一清分平台 Demo V3</title>
+  <title>穗开充电 · 广州公共充电与统一清分平台 Demo V4</title>
   <link rel="stylesheet" href="/styles.css">
   <script defer src="/charging-report.js"></script>
   <script defer src="/station-management.js"></script>
+  <script defer src="/ai-assistant.js"></script>
   <script defer src="/app.js"></script>
 </head>
 <body>
@@ -86,15 +87,19 @@
     <section id="customer" aria-label="车主端">
       <header class="between">
         <h2 class="row"><span data-icon="pin"></span>广州<span id="page-title">找桩</span></h2>
-        <button data-do="account" id="account">车主登录</button>
+        <div class="row car-tools">
+          <button type="button" data-do="assistant" id="assistant-btn"><span data-icon="mic"></span>帮助/语音</button>
+          <button data-do="account" id="account">车主登录</button>
+        </div>
       </header>
       <button id="sticky" data-do="active" hidden></button>
       <div class="scroll" id="mobile-body">
         <div id="find">
+          <div id="car-map" class="map"></div>
           <label class="search row"><span data-icon="search"></span>
             <input id="keyword" type="search" aria-label="搜索场站" placeholder="搜索场站、区域或地址">
           </label>
-          <div id="car-map" class="map"></div>
+          <div id="recommendation"></div>
           <nav id="filters" class="between" aria-label="场站筛选与排序">
             <button class="on" data-filter="all" aria-pressed="true"><span data-icon="grid"></span>全部</button>
             <button data-filter="nearest" aria-pressed="false"><span data-icon="focus"></span>距离最近</button>
@@ -143,16 +148,21 @@
       </div>
       <div id="desk" hidden>
         <div class="between" id="desk-head"></div>
-        <div id="kpis"></div>
-        <nav id="tabs" aria-label="企业端导航"></nav>
-        <div id="overview" class="scroll" hidden>
-          <nav id="health-filters" aria-label="按健康状态筛选"></nav>
-          <div class="network">
-            <div id="network-map"></div>
-            <aside id="alarms" class="card"></aside>
+        <div class="desk-body">
+          <nav id="tabs" class="side-nav" aria-label="企业端导航"></nav>
+          <div class="desk-main">
+            <div id="kpis"></div>
+            <div id="page-hint"></div>
+            <div id="overview" class="scroll" hidden>
+              <nav id="health-filters" aria-label="按健康状态筛选"></nav>
+              <div class="network">
+                <div id="network-map"></div>
+                <aside id="alarms" class="card"></aside>
+              </div>
+            </div>
+            <div id="content" class="scroll"></div>
           </div>
         </div>
-        <div id="content" class="scroll"></div>
       </div>
       <div class="shade" hidden><section class="sheet" role="dialog" aria-modal="true"></section></div>
       <output hidden></output>

@@ -12,6 +12,7 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 
 import server
+from backend.views import FINANCE, POWER_TEXT
 
 
 C1, C2 = "13800138821", "13900139902"
@@ -26,6 +27,9 @@ ENERGY = ENT + "/energy"
 STOP_GUN = ENT + "/guns/{}/stop"
 WITHDRAW = ENT + "/withdrawals"
 STATE = "/api/customer/state"
+HABITS = "/api/customer/habits"
+ASSISTANT = "/api/customer/assistant"
+INSIGHTS = ENT + "/ai-insights"
 TOPUP = "/api/customer/wallet/topup"
 SETTINGS = "/api/customer/settings"
 QUEUE = "/api/queue"
@@ -873,15 +877,29 @@ class ApiTest(unittest.TestCase):
                 self.assertGreater(order["estimatedRemainingMinutes"], 0)
 
     def test_ops_free_text_redaction(self):
-        for text in ("余额 ¥345.67 元 fee", "冻结了 50.00，桩没反应", "付了五十块，充电枪没反应", "扫码显示 1.10 每度"):
+        cases = (
+            ("余额 ¥345.67 元 fee", ("345.67", "fee")),
+            ("冻结了 50.00，桩没反应", ("50.00", "冻结")),
+            ("付了五十块，充电枪没反应", ("五十块",)),
+            ("扫码显示 1.10 每度", ("1.10",)),
+            ("枪头发热，营业额损失三百", ("营业额", "损失", "三百")),
+            ("枪头发热，电压四百伏，电流八十安", ("电压", "电流", "四百伏", "八十安")),
+            ("模块异常，赔付壹佰伍拾", ("赔付", "壹佰")),
+            ("platformFeeAmount=37", ("platformFeeAmount",)),
+            ("totalPrice mismatch", ("totalPrice",)),
+            ("ratedCapacityKw mismatch", ("ratedCapacityKw",)),
+        )
+        for text, forbidden_words in cases:
             self.post(SETTINGS, C1, dict(plateNumber=text))
             self.queue()
             job = self.post(FAULT, C2, dict(stationId="st_01", gunId="st_01_g01", reason=text))["workOrder"]
             ops_dump = json.dumps(self.get(DASH, OPS), ensure_ascii=False)
-            for forbidden in ("345.67", "50.00", "冻结", "五十块", "1.10"):
+            for forbidden in forbidden_words:
                 self.assertNotIn(forbidden, ops_dump)
             self.post(JOB.format(job["woId"]), HQ, dict(action="resolve", note=text))
-            self.assertNotIn("1.10", json.dumps(self.get(DASH, OPS), ensure_ascii=False))
+            after_dump = json.dumps(self.get(DASH, OPS), ensure_ascii=False)
+            for forbidden in forbidden_words:
+                self.assertNotIn(forbidden, after_dump)
             self.queue(action="cancel")
 
     def test_duplicate_plate_cannot_corrupt_queue(self):
@@ -1367,3 +1385,254 @@ class ApiTest(unittest.TestCase):
         latest = self.station("st_01")
         self.assertEqual(latest["fastPricing"]["servicePrice"], 0.45)
         self.assertEqual(latest["slowPricing"]["servicePrice"], 0.18)
+
+    def assert_ops_values(self, response):
+        self.assert_ops_redacted(response)
+
+        def check(value):
+            if isinstance(value, str):
+                self.assertNotRegex(value, FINANCE)
+                self.assertNotRegex(value, POWER_TEXT)
+            elif isinstance(value, (dict, list)):
+                for item in value.values() if isinstance(value, dict) else value:
+                    check(item)
+
+        check(response)
+
+    def test_v4_forecast_scope_opening_and_hours(self):
+        base = {"level", "peakWindows", "isPeakNow", "predictedQueueCars", "headline"}
+        for who in (None, HQ, NORTH, SOUTH, OPS):
+            data = self.get(DASH if who else "/api/stations", who)
+            stations = {s["id"]: s for s in data["stations"]}
+            for sid, s in stations.items():
+                p = s["peakForecast"]
+                self.assertEqual(set(p), base if who == OPS else
+                                 base | {"diversionStationId", "diversionStationName", "diversionTip"})
+                self.assertIn(p["level"], ("low", "medium", "high"))
+                self.assertTrue(p["peakWindows"])
+                self.assertIs(type(p["isPeakNow"]), bool)
+                self.assertGreaterEqual(p["predictedQueueCars"], 0)
+                if sid in ("st_02", "st_03", "st_06", "st_10"):
+                    self.assertEqual(p["level"], "high")
+                    self.assertTrue(p["isPeakNow"])
+                if p.get("diversionStationId"):
+                    other = stations[p["diversionStationId"]]
+                    self.assertNotEqual(other["id"], sid)
+                    self.assertEqual(other["name"], p["diversionStationName"])
+                    self.assertTrue((other.get("guide") or other["management"])["isOpen"])
+                    self.assertGreater(other["freeTotalGuns"], 0)
+                    self.assertEqual(other["queueCount"], 0)
+        self.assertEqual(self.station("st_02")["peakForecast"]["diversionStationId"], "st_01")
+        self.now.return_value = self.now.return_value.replace(hour=14)
+        path = GUIDE.format("st_01")
+        version = self.get(path, HQ)["guide"]["version"]
+        self.post(path, HQ, dict(version=version, mode="paused"))
+        forecast = self.station("st_02")["peakForecast"]
+        self.assertNotEqual(forecast["diversionStationId"], "st_01")
+        self.assertFalse(forecast["isPeakNow"])
+        self.assertNotEqual(self.get(STATE, C1)["recommendation"]["stationId"], "st_01")
+
+    def test_v4_habits_validation_and_reset(self):
+        initial = self.get(STATE, C1)
+        self.assertEqual(initial["habitProfile"], dict(completed=False, preferredDistricts=["天河区"],
+                         usualTimeSlot="evening", priority="cheapest", usualKwh=40,
+                         preferredChargeType="fast", updatedAt=None))
+        self.assertFalse(initial["recommendation"]["basedOnHabit"])
+        payload = dict(preferredDistricts=["海珠区", "海珠区", "番禺区"], usualTimeSlot="night",
+                       priority="free_parking", usualKwh=60, preferredChargeType="slow")
+        self.post(HABITS, body=payload, expected=401)
+        for who in (HQ, NORTH, SOUTH, OPS):
+            self.post(HABITS, who, payload, 403)
+        for key, invalid in (
+            ("preferredDistricts", [[], "天河区", ["天河"], ["北京"], [[]], ["天河区"] * 4]),
+            ("usualTimeSlot", ["dawn", [], None]), ("priority", ["price", {}]),
+            ("usualKwh", [9, 121, True, 40.0, "60", None]), ("preferredChargeType", ["dc", 1]),
+        ):
+            self.post(HABITS, C1, {k: v for k, v in payload.items() if k != key}, 400)
+            for v in invalid:
+                self.post(HABITS, C1, {**payload, key: v}, 400)
+        self.assertEqual(initial, self.get(STATE, C1))
+        result = self.post(HABITS, C1, payload)
+        self.assertEqual(set(result), {"habitProfile", "recommendation", "monthlyAiInsight"})
+        h = result["habitProfile"]
+        self.assertTrue(h["completed"] and h["updatedAt"])
+        self.assertEqual(h["preferredDistricts"], ["海珠区", "番禺区"])
+        rec = result["recommendation"]
+        self.assertTrue(rec["basedOnHabit"])
+        self.assertEqual((rec["stationId"], rec["recommendedChargeType"], rec["waitMinutes"]), ("st_04", "slow", 0))
+        self.assertEqual(rec["unitPrice"], self.station("st_04")["slowPricing"]["totalPrice"])
+        self.assertIn("60 度", result["monthlyAiInsight"]["summary"])
+        self.assertNotEqual(result["monthlyAiInsight"], initial["monthlyAiInsight"])
+        saved = self.get(STATE, C1)
+        self.assertEqual(result, {k: saved[k] for k in result})
+        self.assertEqual(initial["habitProfile"], self.get(STATE, C2)["habitProfile"])
+        for qty in (10, 120):
+            self.post(HABITS, C2, dict(payload, usualKwh=qty))
+        self.post("/api/demo/reset", HQ)
+        for who in (C1, C2):
+            self.assertEqual(initial["habitProfile"], self.get(STATE, who)["habitProfile"])
+
+    def test_v4_advice_personal_orders_only(self):
+        before = self.get(STATE, C2)["monthlyAiInsight"]
+        order = self.start(sid="st_04", gun="g09")
+        self.assertEqual(before, self.get(STATE, C1)["monthlyAiInsight"])
+        self.stop(order)
+        data = self.get(STATE, C1)
+        self.assertIn(order["stationName"], data["monthlyAiInsight"]["summary"])
+        self.assertEqual(data["recommendation"]["recommendedChargeType"], "slow")
+        self.assertEqual(before, self.get(STATE, C2)["monthlyAiInsight"])
+
+    def test_v4_advice_respects_daily_hours(self):
+        path = GUIDE.format("st_01")
+        version = self.get(path, NORTH)["guide"]["version"]
+        self.post(path, NORTH, dict(version=version, mode="daily", opensAt="09:00", closesAt="21:00"))
+        payload = dict(preferredDistricts=["天河区"], usualTimeSlot="night",
+                       priority="cheapest", usualKwh=40, preferredChargeType="fast")
+        r = self.post(HABITS, C1, payload)
+        self.assertEqual(r["recommendation"]["stationId"], "st_01")
+        self.assertEqual(r["monthlyAiInsight"]["suggestedWindow"], "20:00-21:00 平段")
+        self.assertEqual(r["monthlyAiInsight"]["potentialMonthlySavingYuan"], 0)
+
+    def test_v4_assistant_intents_and_limits(self):
+        for value in ("", "  ", "找" * 121, False, 2, [], None):
+            self.post(ASSISTANT, body=dict(query=value), expected=400)
+        self.post(ASSISTANT, body=dict(query="  " + "桩" * 120 + " "))
+        for who in (HQ, NORTH, SOUTH, OPS):
+            self.post(ASSISTANT, who, dict(query="找桩"), 403)
+        for who in (None, C1):
+            result = self.post(ASSISTANT, who, dict(query="帮我找天河附近免费停车不排队的快充站"))
+            self.assertEqual(result["intent"], "find_station")
+            self.assertEqual([s["id"] for s in result["matchedStations"]], ["st_01"])
+            self.assertEqual(set(result["matchedStations"][0]), {"id", "name", "district", "distanceKm",
+                             "totalPrice", "slowTotalPrice", "freeFastGuns", "freeSlowGuns", "queueCount",
+                             "parkingRule", "highlight"})
+            self.assertTrue(result["suggestedPrompts"])
+            for q, expected in (("怎么排队", "取号"), ("快慢充怎么计价", "服务费"), ("多扣怎么退", "原路"),
+                                ("怎么报修", "报修"), ("发票和免密设置", "设置中心"), ("习惯怎么改", "问卷")):
+                faq = self.post(ASSISTANT, who, dict(query=q))
+                self.assertEqual((faq["intent"], faq["matchedStations"]), ("help_faq", []))
+                self.assertIn(expected, faq["answer"])
+        self.post(HABITS, C1, dict(preferredDistricts=["番禺区"], usualTimeSlot="morning",
+                                   priority="fastest", usualKwh=20, preferredChargeType="any"))
+        rows = self.post(ASSISTANT, C1, dict(query="附近空闲的快充"))["matchedStations"]
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0]["district"], "番禺区")
+        rows = self.post(ASSISTANT, body=dict(query="海珠低价慢充有雨棚和休息区"))["matchedStations"]
+        self.assertEqual([s["id"] for s in rows], ["st_04"])
+
+    @patch.dict("os.environ", SUIKAI_LLM_API_URL="")
+    def test_v4_reports_scope_and_settlements(self):
+        self.get(INSIGHTS, expected=401)
+        self.get(INSIGHTS, C1, 403)
+        self.post(HABITS, C1, dict(preferredDistricts=["天河区"], usualTimeSlot="noon",
+                                   priority="cheapest", usualKwh=40, preferredChargeType="fast"))
+        order = self.stop(self.start())
+        self.post("/api/orders/" + order["orderId"] + "/review", C1, dict(rating=2, comment="入口难找 st_04"))
+        all_ids = {s["id"] for s in self.get("/api/stations")["stations"]}
+        for who, n in ((HQ, 12), (NORTH, 5), (SOUTH, 7)):
+            r = self.get(INSIGHTS, who)
+            doc = r["summaryDoc"]
+            self.assertEqual(set(doc), {"title", "updatedAt", "markdown", "statsJson"})
+            self.assertIn(doc["title"], doc["markdown"])
+            stats = doc["statsJson"]
+            dash = self.get(DASH, who)
+            ids = {s["id"] for s in dash["stations"]}
+            self.assertEqual(stats["stationCount"], n)
+            self.assertEqual({s["stationId"] for s in stats["stations"]}, ids)
+            self.assertEqual(stats["totals"]["orderCount"], dash["metrics"]["orderCount"])
+            self.assertEqual(stats["totals"]["kwh"], self.get(ENERGY, who)["totals"]["kwh"])
+            self.assertEqual(stats["totals"]["revenue"], round(sum(s["revenue"] for s in dash["stations"]), 2))
+            for key in ("peakPredictions", "deploymentAdvice"):
+                self.assertEqual({s["stationId"] for s in r[key]}, ids)
+            raw = json.dumps(r, ensure_ascii=False)
+            self.assertNotIn(order["orderId"], raw)
+            self.assertNotIn("入口难找 st_04", raw)
+            if who == HQ:
+                self.assertEqual(r["habitStats"]["completedCount"], 1)
+                self.assertEqual(r["llmStatus"]["mode"], "builtin")
+                self.assertFalse(r["llmStatus"]["configured"])
+                self.assertEqual(len(r["faultReport"]), 4)
+            else:
+                for key in (all_ids - ids) | {"platformFeeTotal", "escrowTotalAmount", "gridPoolAmount",
+                                              "merchantAvailableTotal", "habitStats"}:
+                    self.assertNotIn(key, raw)
+                self.assertTrue(r["reviewInsights"] and r["pricingAdvice"])
+                for item in r["pricingAdvice"]:
+                    self.assertIn(item["stationId"], ids)
+                    self.assertGreater(item["currentFastServicePrice"], item["suggestedFastServicePrice"])
+
+    def test_v4_ops_diagnosis_and_string_redaction(self):
+        dash = self.get(DASH, OPS)
+        self.assert_ops_values(dash)
+        self.assertEqual(len({j["aiDiagnosis"]["category"] for j in dash["workOrders"]}), 4)
+        for job in dash["workOrders"]:
+            self.assertEqual(set(job["aiDiagnosis"]), {"category", "suspectedPart", "spareParts", "preventiveTip"})
+            self.assertNotIn("已隐藏", job["aiDiagnosis"].values())
+        gun = GUN.format("st_01_g01")
+        result = self.post(gun, OPS, dict(status="fault", reason="通信控制单元 50 元 90 kW 负载"))
+        self.assert_ops_values(result)
+        job = result["workOrder"]
+        self.assertEqual(job["faultReason"], "已隐藏")
+        self.assertIn("通信", job["aiDiagnosis"]["category"])
+        path = JOB.format(job["woId"])
+        self.assert_ops_values(self.post(path, OPS, dict(action="accept")))
+        self.assert_ops_values(self.post(path, OPS, dict(action="resolve", note="timeRange overload")))
+        self.assert_ops_values(self.post(gun, OPS, dict(status="idle")))
+        self.post(SETTINGS, C1, dict(plateNumber="财务 €"))
+        self.queue()
+        self.assertNotIn("财务", json.dumps(self.get(DASH, OPS), ensure_ascii=False))
+        self.assert_ops_values(self.get(DASH, OPS))
+        r = self.get(INSIGHTS, OPS)
+        self.assert_ops_values(r)
+        self.assertEqual(set(r), {"briefing", "peakPredictions", "faultReport", "summaryDoc"})
+        self.assertEqual(len(r["peakPredictions"]), 12)
+        self.assertEqual(r["summaryDoc"]["statsJson"]["stationCount"], 12)
+        self.assertEqual(r["faultReport"][0]["count"], 2)
+        self.assertEqual(len(r["faultReport"][0]["locations"]), 2)
+
+    @patch.dict("os.environ", SUIKAI_LLM_API_URL="https://example.invalid/v1/chat/completions",
+                SUIKAI_LLM_API_KEY="test-key", SUIKAI_LLM_MODEL="test-model")
+    @patch("backend.ai_engine.urllib.request.urlopen")
+    def test_v4_llm_summary_and_fallback(self, request):
+        request.return_value.__enter__.return_value.read.return_value = json.dumps(
+            {"choices": [{"message": {"content": "建议关注繁忙场站。"}}]}).encode()
+        r = self.get(INSIGHTS, HQ)
+        request.assert_called_once()
+        self.assertLessEqual(request.call_args.kwargs["timeout"], 3)
+        payload = json.loads(request.call_args.args[0].data)
+        self.assertEqual(payload["messages"][-1]["content"], r["summaryDoc"]["markdown"])
+        self.assertEqual(payload["model"], "test-model")
+        self.assertEqual(r["briefing"], "建议关注繁忙场站。")
+        request.side_effect = TimeoutError
+        r = self.get(INSIGHTS, HQ)
+        self.assertEqual(r["llmStatus"]["mode"], "builtin")
+        self.assertIn("排队", r["briefing"])
+        self.get(INSIGHTS, NORTH)
+        self.get(INSIGHTS, OPS)
+        self.assertEqual(request.call_count, 2)
+
+    def test_v4_draft_permissions_and_no_publish(self):
+        base = REVIEWS.format("st_01")
+        initial = self.get(base, NORTH)
+        rid = initial["reviews"][0]["reviewId"]
+        path = f"{base}/{rid}/ai-draft"
+        self.post(path, expected=401)
+        for who in (SOUTH, OPS, C1):
+            self.post(path, who, expected=403)
+        self.post(base + "/bad/ai-draft", NORTH, expected=404)
+        self.post(REVIEWS.format("missing") + "/bad/ai-draft", HQ, expected=404)
+        self.post(REVIEWS.format("st_02") + f"/{rid}/ai-draft", NORTH, expected=404)
+        for who, identity in ((HQ, "平台"), (NORTH, "本站")):
+            draft = self.post(path, who)["draft"]
+            self.assertIn(identity, draft)
+            self.assertIn("入口", draft)
+            self.assertLessEqual(len(draft), 120)
+        self.assertEqual(initial, self.get(base, NORTH))
+
+    def test_v4_ai_script(self):
+        status, headers, raw = self.http("GET", "/ai-assistant.js")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Type"], "application/javascript; charset=utf-8")
+        self.assertEqual(raw, (server.PUBLIC / "ai-assistant.js").read_bytes())
+        page = self.http("GET", "/")[2].decode()
+        self.assertLess(page.index('src="/ai-assistant.js"'), page.index('src="/app.js"'))

@@ -203,11 +203,22 @@ function replyToReview(rid) {
   const old = ownReply(row);
   sheet(ent,"reply",old ? "修改回复" : "回复车主",`<form data-form="reply" data-id="${id}" data-review="${rid}" class="stack manage-page">
     <h3>${managedStation(id).name}</h3>${reviewCard(row)}
+    ${button("draft","AI 生成回复草稿")}
     <label>${ent.data.roleView === "merchant" ? "商家" : "平台"}回复
       <textarea name="text" rows="4" maxlength="300" required placeholder="请输入公开回复，最多 300 字">${escapeHtml(old?.text || "")}</textarea></label>
     <small>回复将公开显示在场站评价及车主的订单详情中。</small>
     <button class="primary">${icon("check")}发布回复</button></form>`,goBack("manageReviews",id));
   $('#enterprise [data-form="reply"]').previousText = old?.text || "";
+}
+function draftReply() {
+  const form = $('#enterprise [data-form="reply"]');
+  const {id,review} = form.dataset;
+  return exclusive(ent,async current => {
+    const {draft} = await api(`${enterprise}/stations/${id}/reviews/${review}/ai-draft`,ent.token,{});
+    if (!current() || !form.isConnected) return;
+    form.elements.text.value = draft;
+    toast(ent,"已生成草稿，可修改后发布");
+  });
 }
 function submitReply(form) {
   const {id,review} = form.dataset;

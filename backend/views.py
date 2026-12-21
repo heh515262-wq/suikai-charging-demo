@@ -1,30 +1,50 @@
 """从同一份实时明细构建场站和按角色隔离的看板。"""
 
 import re
+import unicodedata
 from collections import Counter
 
+from .ai_engine import add_forecasts
 from .guide import guide, opening
 from .ledger import cents, subledger, total
 from .power import gun_view, power_summary
 from .seed import MERCHANTS, current_period, tariff
 
 
+CN_DIGITS = "零〇一二三四五六七八九十百千万亿两壹贰叁肆伍陆柒捌玖拾佰仟"
 FINANCE = re.compile(
-    r"price|pricing|periodLabel|currentTimeRange|isCurrent|amount|fee|revenue|balance|ledger|settle|withdraw|wallet|prepay|refund|freeze|topup|bill|rmb|cny|usd|[¥￥$元圆]|"
-    r"分账|金额|余额|价格|电价|收费|费用|电费|服务费|账本|营收|提现|清分|退款|充值|支付|冻结|预付|扣款|扣费|多扣|退差|退回|钱包|账单|实扣|实收|单价|块钱|付了|花了|总计|合计|一共|总共|"
-    r"[零一二三四五六七八九十百千万两壹贰叁肆伍陆柒捌玖拾佰仟\d]+\s*[块毛角分元圆钱币]|"
+    r"price|pricing|periodLabel|currentTimeRange|isCurrent|amount|fee|revenue|balance|ledger|settle|withdraw|wallet|"
+    r"prepay|refund|freeze|topup|bill|rmb|cny|usd|"
+    r"\b(?:turnover|profit|margin|cost|loss|income|money|cash|payment|tax|invoice|discount|subsidy|coupon|tariff|quote|hkd|eur)\b|"
+    r"[¥￥$€£₩₽元圆]|"
+    r"分账|金额|余额|价格|电价|收费|费用|电费|服务费|停车费|手续费|占桩费|超时费|违约金|押金|账本|营收|营业额|交易额|成交额|销售额|"
+    r"收入|收益|盈利|利润|毛利|净利|亏损|损失|赔付|赔偿|补贴|返现|优惠|折扣|成本|报价|消费|回款|款项|钱款|账款|流水|"
+    r"财务|资金|收款|付款|结算|调价|计价|费率|转账|提现|清分|退款|充值|支付|冻结|预付|扣款|扣费|多扣|退差|退回|钱包|账单|发票|开票|税率|"
+    r"实扣|实收|实付|单价|总价|差价|块钱|毛钱|分钱|付了|花了|赚了|亏了|赔了|总计|合计|一共|总共|"
+    rf"[{CN_DIGITS}\d]+\s*[块毛角分元圆钱币刀](?![钟析配类流开别支])|"
     r"\d+\.\d{1,2}",
     re.I,
 )
-ANY_NUM = re.compile(r"\d")
-POWER_TEXT = re.compile(r"功率|负载|千瓦|kW|livePower|loadPercent", re.I)
+ANY_NUM = re.compile(
+    r"\d|[零〇两二三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟]|"
+    rf"一(?=[{CN_DIGITS}度块毛角分元圆钱币伏安瓦])"
+)
+POWER_TEXT = re.compile(
+    r"功率|负载|负荷|电压|电流|伏特|安培|瓦特|千瓦|兆瓦|千伏|毫安|安时|千伏安|电能|"
+    r"kW|livePower|ratedCapacity|loadPercent|overload|voltageV|currentA|chargeSessionId|timeRange|nextLowPeriodTip|"
+    r"\b(?:MW|kVA|kV|mA|kWh|voltage|amperage|wattage)\b|"
+    rf"(?:[{CN_DIGITS}]+|\d+(?:\.\d+)?)\s*(?:伏特?|安培?|瓦特?|kW|MW|kVA|kV|mA|kWh|[伏瓦]|安(?![全排装稳心静]))|"
+    rf"[{CN_DIGITS}]+\s*(?:V|A|W)\b",
+    re.I,
+)
 
 
 def ops_text(value, strict_numbers=False):
-    # 工单和车牌来自用户输入，按整段隐藏，避免只移除货币符号而留下金额。
+    # 工单和车牌来自用户输入，按整段隐藏，避免只移除货币符号而留下金额或实时电气参数。
     if not value:
         return value
-    if FINANCE.search(value) or POWER_TEXT.search(value) or (strict_numbers and ANY_NUM.search(value)):
+    if (FINANCE.search(value) or POWER_TEXT.search(value) or (strict_numbers and ANY_NUM.search(value))
+            or any(unicodedata.category(c) == "Sc" for c in value)):
         return "已隐藏"
     return value
 
@@ -99,11 +119,12 @@ def station_view(station, hardware_only=False, current=None):
 
 def public_stations(state, mode, keyword):
     current = current_period()
-    rows = [station_view(s, current=current) for s in state.stations.values()
-            if any(keyword in s[key] for key in ("name", "district", "address"))]
+    rows = [station_view(s, current=current) for s in state.stations.values()]
     for row in rows:
         sid = row["id"]
         row["guide"] = guide(state.guides[sid], state.reviews[sid], state.review_versions[sid])
+    add_forecasts(rows)
+    rows = [s for s in rows if any(keyword in s[key] for key in ("name", "district", "address"))]
     if mode == "no_queue":
         rows = [s for s in rows if s["freeTotalGuns"] and s["guide"]["isOpen"]]
     elif mode == "free_parking":
@@ -169,6 +190,7 @@ def dashboard(state, user):
     result = dict(roleView=role, metrics=metrics, stations=stations, workOrders=jobs,
                   clearingLedger=None)
     if role == "ops":
+        add_forecasts(stations, hardware_only=True)
         result["workOrders"] = [ops_job(job) for job in jobs]
         return result
 
@@ -185,6 +207,7 @@ def dashboard(state, user):
                 gun["chargeSessionId"] = state.charge_sessions[gun["gunId"]]
                 gun["hasOrder"] = gun["chargeSessionId"] in state.orders
 
+    add_forecasts(stations)
     records = [r for r in state.records if r["stationId"] in visible]
     withdrawals = [w for w in state.withdrawals if role != "merchant" or w["merchantId"] == mid]
     metrics["orderCount"] = len(records)
