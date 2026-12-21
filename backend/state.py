@@ -1,7 +1,7 @@
 """每个 HTTP 服务实例独立的内存状态，调用方持锁执行一次完整请求。"""
 
 import re
-from datetime import date
+from datetime import date, datetime, timedelta
 from math import isfinite
 from time import monotonic
 from uuid import uuid4
@@ -96,6 +96,7 @@ class State:
         self.tickets = {}
         self.queue_serial = {k: len(s["queueVehicles"]) for k, s in self.stations.items()}
         self.orders = {}
+        self.seed_customer_history()
         self.active = {}
         self.jobs = []
         for station in self.stations.values():
@@ -103,6 +104,37 @@ class State:
                 if gun["status"] == "fault":
                     self.mark_fault(station, gun, gun["faultReason"])
         return {"reset": True}
+
+    def seed_customer_history(self):
+        """个人示例账单复用计费与清分计算，不入企业流水或钱包。"""
+        uid = "u_cust_1"
+        now = datetime.fromisoformat(stamp())
+        first = now.replace(day=1, hour=0, minute=0, second=0)
+        last = first - timedelta(days=1)
+        samples = [
+            ("st_04", "slow", 36, last.replace(day=8, hour=8), 330, "平段"),
+            ("st_08", "fast", 42, last.replace(day=18, hour=14), 32, "高峰"),
+            ("st_02", "fast", 50, first.replace(day=min(5, now.day), hour=10), 35, "高峰"),
+            ("st_01", "fast", 46, first.replace(day=min(12, now.day), hour=17), 30, "高峰"),
+        ]
+        for sid, kind, units, start, minutes, period in samples:
+            # 月初不足两次充电时，将尚未到来的时段移至上月底。
+            if start + timedelta(minutes=minutes) > now:
+                start -= timedelta(days=1)
+            station = self.stations[sid]
+            gun = next(g for g in station["guns"] if g["type"] == kind)
+            if sid == "st_01" and start < first:
+                start, period = first - timedelta(minutes=minutes), "平段"
+            price = tariff(station, kind, (period, ""))
+            order = dict(orderId=f"history_{uid}_{sid}", stationId=sid, stationName=station["name"],
+                         merchantId=station["merchantId"], merchantName=station["merchantName"],
+                         gunId=gun["gunId"], gunCode=gun["gunCode"], gunLabel=gun["label"],
+                         plateNumber=self.settings[uid]["plateNumber"], ratedPowerKw=gun["powerKw"],
+                         payMode="prepay", chargeType=kind, periodLabel=period, prepayAmount=100,
+                         startedAt=stamp(start), kwh=units, **{k: price[k] for k in PRICE_FIELDS})
+            settle(order, stamp(start + timedelta(minutes=minutes)))
+            order["review"] = dict(rating=5, comment="", sample=True, createdAt=order["endedAt"])
+            self.orders[order["orderId"]] = (uid, order)
 
     def sync_profile(self, user):
         settings = self.settings[user["id"]]
@@ -513,7 +545,8 @@ class State:
 
     def customer_advice(self, uid):
         completed = [o for owner, o in self.orders.values() if owner == uid and o["status"] == "completed"]
-        return ai.customer_advice(self.habits[uid], completed, public_stations(self, "all", "")["stations"])
+        return ai.customer_advice(self.habits[uid], completed, public_stations(self, "all", "")["stations"],
+                                  self.records)
 
     def save_habits(self, uid, body):
         areas, slot, priority, units, kind = (body.get(k) for k in (
@@ -532,6 +565,7 @@ class State:
         if uid in self.active:
             self.advance(uid)
         history = [o for owner, o in reversed(self.orders.values()) if owner == uid]
+        history.sort(key=lambda o: o["endedAt"] or "9999", reverse=True)
         return dict(activeQueue=self.active_queue(uid), orders=history, today=stamp()[:10],
                     profile=self.profiles[uid], **self.customer_advice(uid),
                     wallet=self.wallets[uid], settings=self.settings[uid],

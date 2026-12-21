@@ -16,16 +16,39 @@ LABELS = dict(zip(SLOTS + PRIORITIES + ("fast", "slow", "any"),
 HOT = {"st_02", "st_03", "st_06", "st_10"}
 
 
-def add_forecasts(stations, hardware_only=False):
-    """调用方先限定可见站点。车流窗口与电价时段独立。"""
+def open_spans(guide):
+    if guide["mode"] == "paused":
+        return []
+    if guide["mode"] == "allDay":
+        return [("00:00", "24:00")]
+    a, b = guide["opensAt"], guide["closesAt"]
+    return [(a, b)] if a < b else [(a, "24:00"), ("00:00", b)]
+
+
+def quiet_spans(guide, windows):
+    """从营业区间中扣除预计繁忙时段，跨日营业拆成两段计算。"""
+    spans = open_spans(guide)
+    for window in windows:
+        a, b = window.split("-")
+        spans = [(l, r) for start, end in spans
+                 for l, r in ((start, min(a, end)), (max(b, start), end)) if l < r]
+    return sorted(spans)
+
+
+def add_forecasts(stations, records, guides, hardware_only=False):
+    """先限定可见范围。历史热度只修正车流判断，不向运维输出流水。"""
     now = seed.guangzhou_now().strftime("%H:%M")
+    counts = Counter(r["stationId"] for r in records)
     for s in stations:
-        busy = s["id"] in HOT
+        sid = s["id"]
+        busy = sid in HOT or counts[sid] >= 8
         windows = ["12:00-14:00", "17:30-20:00"] if busy else ["18:00-20:00"]
         queue = s["queueCount"]
         usage = s["chargingGuns"] / max(1, s["totalGuns"] - s["faultGuns"])
-        high = queue > 0 or usage >= .85 or (busy and usage >= .65)
-        level = "high" if high else "medium" if busy or usage >= .5 else "low"
+        # 北京路商圈及历史到站较多的场站，接近三成占用时提前提示。
+        commercial = usage >= .28 and (sid == "st_08" or counts[sid] >= 7)
+        high = queue > 0 or usage >= .8
+        level = "high" if high else "medium" if commercial or usage >= .35 else "low"
         peak = level != "low" and any(w[:5] <= now < w[-5:] for w in windows)
         expected = max(queue, queue + (2 if busy else 1) - s["freeTotalGuns"]) if high else 0
         headline = "车流平稳" if level == "low" else ("当前车流繁忙" if peak else windows[-1] + " 车流较多")
@@ -42,9 +65,17 @@ def add_forecasts(stations, hardware_only=False):
         candidates = [t for t in stations if t != s and (t.get("guide") or t["management"])["isOpen"]
                       and not t["queueCount"] and t["freeTotalGuns"] >= 2 and t["freeFastGuns"]]
         target = min(candidates, key=rank, default=None) if level != "low" else None
-        tip = f"建议在 {windows[-1][-5:]} 后错峰充电"
+        quiet = quiet_spans(guides[sid], windows)
+        tip = "关注空闲枪口变化"
+        if quiet:
+            a, b = next(((a, b) for a, b in quiet if a >= now), quiet[0])
+            tip = f"建议 {a}-{b} 错峰到站"
+        if not (s.get("guide") or s["management"])["isOpen"]:
+            tip = "当前未营业"
+        elif level == "low":
+            tip = "空闲充足，可承接周边车流" if s["freeTotalGuns"] else "暂无可用枪，请先检修"
         if target:
-            tip = f"可去{target['name']}（空闲 {target['freeTotalGuns']} 枪），或 20:00 后错峰"
+            tip += f"，也可去{target['name']}（空闲 {target['freeTotalGuns']} 枪）"
         forecast.update(diversionStationId=target and target["id"],
                         diversionStationName=target and target["name"], diversionTip=tip)
 
@@ -72,86 +103,132 @@ def preference(s, habit):
             priority == "fastest" and not s["freeFastGuns"])
 
 
-def saving_window(guide, price, slot):
-    """只在营业时间内比较低谷和平段，避开午晚车流高峰。"""
-    start, end = guide["opensAt"], guide["closesAt"]
-    if guide["mode"] == "allDay":
-        hours = [("00:00", "24:00")]
-    elif start > end:
-        hours = [(start, "24:00"), ("00:00", end)]
-    else:
-        hours = [(start, end)]
+def saving_window(s, kind, slot):
+    """返回营业且避开预计繁忙的低价区间。没有交集时不承诺低价或免排队。"""
+    price = s[kind + "Pricing"]
     rates = {r["period"]: r["totalPrice"] for r in price["priceSchedule"]}
+    spans = quiet_spans(s["guide"], s["peakForecast"]["peakWindows"])
+    preferred = {"morning": ("07:00", "11:00"), "noon": ("11:00", "15:00"),
+                 "evening": ("17:00", "21:00")}.get(slot)
     choices = []
-    for label, a, b, preferred in (("低谷", "00:00", "08:00", ("night", "morning")),
-                                  ("平段", "08:00", "10:00", ("morning",)),
-                                  ("平段", "20:00", "24:00", ("evening", "night"))):
-        for opens, closes in hours:
-            left, right = max(a, opens), min(b, closes)
-            if left < right:
-                choices.append((rates[label], slot not in preferred, f"{left}-{right} {label}"))
-    if not choices or min(choices)[0] > price["totalPrice"]:
-        return price["totalPrice"], "当前营业时段"
-    rate, _, window = min(choices)
-    return rate, window
+    for label in ("低谷", "平段"):
+        for start, end in seed.PERIODS[label]:
+            for opens, closes in spans:
+                a, b = max(f"{start:02}:00", opens), min(f"{end:02}:00", closes)
+                if a < b:
+                    match = (a < "07:00" or b > "22:00") if slot == "night" else (
+                        preferred and a < preferred[1] and b > preferred[0])
+                    # 夜间偏好遇到提前打烊时，同价优先靠近夜间的晚间窗口。
+                    priority = 0 if match else 1 if slot == "night" and b > "20:00" else 2
+                    choices.append((rates[label], priority, f"{a}-{b} {label}"))
+    if choices and min(choices)[0] <= price["totalPrice"]:
+        rate, _, window = min(choices)
+        return rate, window
+    return price["totalPrice"], "当前营业时段"
 
 
-def customer_advice(habit, orders, stations):
+def customer_advice(habit, orders, stations, records):
+    surveyed = habit["completed"]
+    slot = habit["usualTimeSlot"] if surveyed else None
     visits = Counter(o["stationId"] for o in orders)
-    kind = habit["preferredChargeType"]
-    if orders and not habit["completed"]:
-        kind = Counter(o["chargeType"] for o in orders).most_common(1)[0][0]
-    cheap = habit["priority"] == "cheapest"
+    districts = Counter()
+    for s in stations:
+        districts[s["district"]] += visits[s["id"]]
+    kinds = Counter(o["chargeType"] for o in orders)
+    n = len(orders)
+    volume = total(orders, "kwh")
+    average = volume / n if n else 0
+    paid = total(orders, "actualAmount") / volume if volume else 0
+    peaks = sum(o["periodLabel"] in ("高峰", "尖峰") for o in orders) / max(n, 1)
+    units = habit["usualKwh"] if surveyed else round(average, 2) if n else 40
+    heat = Counter(r["stationId"] for r in records)
+    basis = []
+    if n:
+        basis.append(f"本人历史 {n} 笔订单 · 均充 {average:.1f} 度 · 峰段 {peaks:.0%}")
+        basis.append(f"实付均价 ¥{paid:.2f}/度 · 快充 {kinds['fast']/n:.0%} · 慢充 {kinds['slow']/n:.0%}")
+    else:
+        basis.append("暂无本人已结算订单" + ("" if surveyed else " · 按 40 度试算"))
+    if surveyed:
+        basis.append(f"问卷 · {'、'.join(habit['preferredDistricts'])} · {LABELS[slot]} · "
+                     f"{LABELS[habit['priority']]} · {units} 度 · {LABELS[habit['preferredChargeType']]}")
     options = []
     for s in stations:
         if not s["guide"]["isOpen"]:
             continue
+        sid = s["id"]
+        # 先区分能否立即充电，再比较个人到站规律、实时运行状态与预期花费。
+        station_score = (s["freeTotalGuns"] * .3 + s["guide"]["rating"] * 1.5
+                         - s["loadPercent"] * .04 - s["faultGuns"] * 1.5
+                         - min(heat[sid], 30) * .15 - s["distanceKm"] * .25 - s["queueCount"] * 3)
+        if n:
+            station_score += (visits[sid] * 10 + districts[s["district"]] * 14) / n
+        if surveyed:
+            station_score += 20 * (s["district"] in habit["preferredDistricts"])
+            station_score += 14 * (habit["priority"] == "free_parking" and s["freeParking"])
         for k in ("fast", "slow"):
             if not any(g["type"] == k and g["status"] != "fault" for g in s["guns"]):
                 continue
             free = s["free" + k.title() + "Guns"]
             price = s[k + "Pricing"]["totalPrice"]
-            score = (not free or bool(s["queueCount"]), preference(s, habit),
-                     kind != "any" and kind != k, habit["priority"] == "fastest" and k != "fast",
-                     s["queueCount"], -visits[s["id"]] if not habit["completed"] else 0,
-                     price if cheap else -free, -visits[s["id"]], price, s["distanceKm"])
-            options.append((score, s, k))
+            low, suggested = saving_window(s, k, slot)
+            score = station_score + min(free, 4) * .5
+            if n:
+                score += 14 * kinds[k] / n + max(0, paid - low) * average * peaks * .15
+            if surveyed:
+                score += 18 * (k == habit["preferredChargeType"])
+                score += 12 * (habit["priority"] == "fastest" and k == "fast")
+            cheap = surveyed and habit["priority"] == "cheapest"
+            rate = low if cheap and slot in ("night", "morning") else price
+            score -= rate * units * (.45 if cheap else .18)
+            ready = bool(free and not s["queueCount"])
+            options.append(((ready, score), s, k, low, suggested))
     if not options:
         insight = dict(headline="暂无可用场站", summary="请稍后再查看空闲枪口。出发前请确认营业时间。",
-                       potentialMonthlySavingYuan=0, suggestedWindow="营业后")
+                       potentialMonthlySavingYuan=0, suggestedWindow="营业后",
+                       dataBasis=basis + [f"已检查 {len(stations)} 站营业与枪口状态"])
         return dict(habitProfile=habit, recommendation=None, monthlyAiInsight=insight)
 
-    _, s, k = min(options, key=lambda item: item[0])
+    (ready, _), s, k, low, suggested = max(options, key=lambda item: item[0])
     price = s[k + "Pricing"]
-    units = habit["usualKwh"]
-    slot = LABELS[habit["usualTimeSlot"]]
-    wait = s["estimatedWaitMinutes"] or 5 * s["queueCount"]
-    window = "20:00 后错峰" if wait else "现在前往（免排队）"
     current = price["totalPrice"]
-    peak = price["priceSchedule"][2]["totalPrice"]
-    low, suggested = saving_window(s["guide"], price, habit["usualTimeSlot"])
-    if cheap and low < current and habit["usualTimeSlot"] in ("night", "morning"):
+    wait = 0 if ready else max(5, s["estimatedWaitMinutes"], 5 * s["queueCount"])
+    window = "现在前往（免排队）"
+    if not ready:
+        spans = quiet_spans(s["guide"], s["peakForecast"]["peakWindows"])
+        if suggested != "当前营业时段":
+            window = suggested + " 预计较闲"
+        elif spans:
+            a, b = spans[-1]
+            window = f"{a}-{b} 错峰，出发前确认余位"
+        else:
+            window = s["guide"]["hours"] + " 内请先确认余位"
+    elif surveyed and habit["priority"] == "cheapest" and low < current and slot in ("night", "morning"):
         window = suggested
-    saving = max(0, cents(peak) - cents(current)) * units / 100
-    reason = (f"{s['district']} · {LABELS[habit['priority']]}，{LABELS[k]}空闲 {s['free'+k.title()+'Guns']} 枪，"
-              f"按现价充 {units} 度比本站高峰价预计省 ¥{saving:.2f}")
-    rec = dict(basedOnHabit=habit["completed"], stationId=s["id"], stationName=s["name"],
+    basis.extend([f"本站负载 {s['loadPercent']:g}% · 空闲 {s['freeTotalGuns']} 枪 · 评分 {s['guide']['rating']:.1f}★",
+                  f"排队 {s['queueCount']} 车 · 故障 {s['faultGuns']} 枪 · 历史结算 {heat[s['id']]} 笔",
+                  f"广州分时电价 · {LABELS[k]}现价 ¥{current:.2f} · {suggested} ¥{low:.2f}/度"])
+    reference = paid if volume else next(r["totalPrice"] for r in price["priceSchedule"] if r["period"] == "高峰")
+    saving = max(0, cents((reference - current) * units)) / 100
+    reason = (f"{s['district']} · {LABELS[k]}空闲 {s['free'+k.title()+'Guns']} 枪，"
+              f"按现价充 {units:g} 度比{'本人历史均价' if volume else '本站高峰价'}预计省 ¥{saving:.2f}")
+    rec = dict(basedOnHabit=surveyed, stationId=s["id"], stationName=s["name"],
                district=s["district"], recommendedTimeWindow=window, recommendedChargeType=k,
-               unitPrice=current, estimatedSavingYuan=saving, waitMinutes=wait, reason=reason)
-    month = [o for o in orders if o["endedAt"].startswith(stamp()[:7])]
-    potential = (max(0, cents(total(month, "actualAmount")) - cents(low * total(month, "kwh"))) / 100
-                 if month else max(0, cents(current) - cents(low)) * units / 100)
+               unitPrice=current, estimatedSavingYuan=saving, waitMinutes=wait, reason=reason, dataBasis=basis)
+    month_key = stamp()[:7]
+    month = [o for o in orders if o["endedAt"].startswith(month_key)]
+    used = total(month, "kwh") if month else units
+    cost = cents(total(month, "actualAmount")) if month else cents((paid or current) * used)
+    potential = max(0, cost - (cents(low) * cents(used) + 50) // 100) / 100
     history = ""
-    if orders:
-        favorite = Counter(o["stationName"] for o in orders).most_common(1)[0][0]
-        usual = Counter(o["periodLabel"] for o in orders).most_common(1)[0][0]
-        history = f"常去{favorite}，多在{usual}充电。"
-    basis = f"本月已充 {total(month, 'kwh'):g} 度" if month else f"按每月充一次 {units} 度估算"
-    note = f"如果您{slot}常充 {units} 度" if habit["completed"] else "如果时间宽松"
-    summary = (f"{history}{basis}，可对比{s['name']} {suggested}的{LABELS[k]}价。"
-               f"{note}，也可比较慢充价，出发前请确认空闲枪口。")
+    if n:
+        favorite = Counter(o["stationName"] for o in reversed(orders)).most_common(1)[0][0]
+        history = f"常去{districts.most_common(1)[0][0]}，到过{favorite}，峰段占 {peaks:.0%}。"
+    amount = f"本月已充 {used:g} 度" if month else f"按每月充一次 {units:g} 度估算"
+    note = f"您偏好{LABELS[slot]}充 {units} 度。" if surveyed else ""
+    summary = (f"{history}{note}{amount}，按{s['name']} {suggested}的{LABELS[k]}价 "
+               f"¥{low:.2f}/度测算，出发前请确认空闲枪口。")
     insight = dict(headline=f"错峰充电预计每月可省 ¥{potential:.2f}", summary=summary,
-                   potentialMonthlySavingYuan=potential, suggestedWindow=suggested)
+                   potentialMonthlySavingYuan=potential, suggestedWindow=suggested, dataBasis=basis)
     return dict(habitProfile=habit, recommendation=rec, monthlyAiInsight=insight)
 
 
@@ -256,21 +333,24 @@ def station_stats(s):
 
     return dict(stationId=s["id"], stationName=s["name"], totalGuns=s["totalGuns"],
                 chargingGuns=s["chargingGuns"], faultGuns=s["faultGuns"], queueCount=s["queueCount"],
-                utilizationPercent=round(100 * s["chargingGuns"] / s["totalGuns"]),
+                utilizationPercent=round(100 * s["chargingGuns"] / max(1, s["totalGuns"] - s["faultGuns"])),
                 fastIdlePercent=idle("Fast"), slowIdlePercent=idle("Slow"),
                 openWorkOrderCount=s["openWorkOrderCount"], peakForecast=s["peakForecast"])
 
 
 def deployment(row):
     if row["faultGuns"]:
-        action = "先恢复故障枪，再评估加桩"
+        action = "优先修故障枪"
+        reason = f"修复 {row['faultGuns']} 把故障枪后再评估缺口"
     elif row["queueCount"] or row["utilizationPercent"] >= 80:
-        action = "评估增设 2 把快充枪，优先缓解排队"
+        action = "建议增设快充"
+        reason = f"有效枪占用 {row['utilizationPercent']}%，增加快充位可缩短等候"
     elif row["slowIdlePercent"] == 100 and row["fastIdlePercent"] <= 50:
-        action = "评估将 1 个慢充位改为快充位"
+        action = "慢充改快充"
+        reason = "慢充全空，快充已用过半，可先改造一个车位"
     else:
-        action = "保持现有配比，引导平谷时段到站"
-    reason = f"在充率 {row['utilizationPercent']}% · 排队 {row['queueCount']} 车 · 故障 {row['faultGuns']} 枪"
+        action = "维持并平谷引流"
+        reason = f"尚有 {row['totalGuns'] - row['chargingGuns']} 把空闲枪，可引导周边车辆到站"
     return dict(stationId=row["stationId"], stationName=row["stationName"], action=action, reason=reason)
 
 
@@ -348,7 +428,7 @@ def collect_stats(state, dash):
             if s["freeFastGuns"] >= 2 and not s["queueCount"] and current > .01:
                 pricing.append(dict(**identity, currentFastServicePrice=current,
                                     suggestedFastServicePrice=max(1, cents(current) - 2) / 100,
-                                    reason=f"快充空闲 {s['freeFastGuns']} 枪，建议小幅下调吸引平谷客流"))
+                                    reason="吸引平谷客流，提高快充位使用率"))
             issues = Counter(t for item in items if item["rating"] < 5 for t in topics(item["comment"]))
             if issues or any(i["rating"] <= 3 for i in items):
                 topic, count = issues.most_common(1)[0] if issues else ("其他反馈", sum(i["rating"] <= 3 for i in items))

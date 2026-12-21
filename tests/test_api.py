@@ -888,6 +888,8 @@ class ApiTest(unittest.TestCase):
             ("platformFeeAmount=37", ("platformFeeAmount",)),
             ("totalPrice mismatch", ("totalPrice",)),
             ("ratedCapacityKw mismatch", ("ratedCapacityKw",)),
+            ("欠款200", ("欠款", "200")),
+            ("每度2", ("每度",)),
         )
         for text, forbidden_words in cases:
             self.post(SETTINGS, C1, dict(plateNumber=text))
@@ -1473,14 +1475,70 @@ class ApiTest(unittest.TestCase):
             self.assertEqual(initial["habitProfile"], self.get(STATE, who)["habitProfile"])
 
     def test_v4_advice_personal_orders_only(self):
-        before = self.get(STATE, C2)["monthlyAiInsight"]
+        first = self.get(STATE, C1)
+        self.assertEqual(len(first["orders"]), 4)
+        self.assertEqual(self.get(STATE, C2)["orders"], [])
+        self.assertEqual(len({o["endedAt"][:7] for o in first["orders"]}), 2)
+        self.assertEqual(first["wallet"], dict(balance=128.5, transactions=[]))
+        self.assertEqual(self.get(DASH, HQ)["metrics"]["orderCount"], 60)
+        for o in first["orders"]:
+            self.assertEqual(o["status"], "completed")
+            self.assertTrue(o["review"])
+            self.assert_split(o)
+        for key in ("recommendation", "monthlyAiInsight"):
+            basis = " ".join(first[key]["dataBasis"])
+            for value in ("本人历史 4 笔", "43.5 度", "峰段 75%", "快充 75%", "负载", "评分", "历史结算 5 笔"):
+                self.assertIn(value, basis)
+            self.assertNotIn("问卷", basis)
+        self.assertEqual(first["recommendation"]["recommendedChargeType"], "fast")
         order = self.start(sid="st_04", gun="g09")
-        self.assertEqual(before, self.get(STATE, C1)["monthlyAiInsight"])
+        self.assertEqual(first["monthlyAiInsight"], self.get(STATE, C1)["monthlyAiInsight"])
         self.stop(order)
         data = self.get(STATE, C1)
         self.assertIn(order["stationName"], data["monthlyAiInsight"]["summary"])
-        self.assertEqual(data["recommendation"]["recommendedChargeType"], "slow")
-        self.assertEqual(before, self.get(STATE, C2)["monthlyAiInsight"])
+        self.assertIn("本人历史 5 笔", data["recommendation"]["dataBasis"][0])
+        self.assertEqual(data["recommendation"]["recommendedChargeType"], "fast")
+        other = self.get(STATE, C2)
+        self.assertEqual(other["orders"], [])
+        self.assertIn("暂无本人", other["monthlyAiInsight"]["dataBasis"][0])
+        self.post("/api/demo/reset", HQ)
+        self.assertEqual(len(self.get(STATE, C1)["orders"]), 4)
+        self.assertEqual(self.get(STATE, C2)["orders"], [])
+
+    def test_v4_three_levels_and_combined_advice(self):
+        groups = {"high": (2, 3, 6, 10), "medium": (5, 8, 9, 12), "low": (1, 4, 7, 11)}
+        for who in (None, HQ, OPS):
+            stations = self.get(DASH if who else "/api/stations", who)["stations"]
+            self.assertEqual({s["id"]: s["peakForecast"]["level"] for s in stations},
+                             {f"st_{n:02}": k for k, ids in groups.items() for n in ids})
+        result = self.post(HABITS, C1, dict(preferredDistricts=["海珠区"], usualTimeSlot="night",
+                           priority="cheapest", usualKwh=60, preferredChargeType="slow"))
+        self.assertEqual(result["recommendation"]["stationId"], "st_04")
+        self.assertEqual(result["recommendation"]["recommendedChargeType"], "slow")
+        for key in ("recommendation", "monthlyAiInsight"):
+            basis = " ".join(result[key]["dataBasis"])
+            for value in ("本人历史 4 笔", "问卷", "60 度", "空闲 9 枪", "历史结算 5 笔", "评分"):
+                self.assertIn(value, basis)
+        self.stop(self.start(C2, "st_04", "g09"), C2)
+        basis = " ".join(self.get(STATE, C1)["recommendation"]["dataBasis"])
+        self.assertIn("本人历史 4 笔", basis)
+        self.assertIn("历史结算 6 笔", basis)
+        for gid in ("g09", "g10", "g11"):
+            self.post(GUN.format("st_04_" + gid), HQ, dict(status="fault"))
+        rec = self.get(STATE, C1)["recommendation"]
+        self.assertNotEqual((rec["stationId"], rec["recommendedChargeType"]), ("st_04", "slow"))
+
+    def test_v4_full_station_early_close(self):
+        for s in self.get("/api/stations")["stations"]:
+            path = GUIDE.format(s["id"])
+            update = dict(mode="daily", opensAt="09:00", closesAt="17:00") if s["id"] == "st_02" else dict(mode="paused")
+            self.post(path, HQ, dict(version=s["guide"]["version"], **update))
+        result = self.get(STATE, C1)
+        rec = result["recommendation"]
+        self.assertEqual(rec["stationId"], "st_02")
+        self.assertGreater(rec["waitMinutes"], 0)
+        self.assertIn("09:00-10:00", rec["recommendedTimeWindow"])
+        self.assertNotIn("20:00", self.station("st_02")["peakForecast"]["diversionTip"])
 
     def test_v4_advice_respects_daily_hours(self):
         path = GUIDE.format("st_01")
@@ -1491,7 +1549,7 @@ class ApiTest(unittest.TestCase):
         r = self.post(HABITS, C1, payload)
         self.assertEqual(r["recommendation"]["stationId"], "st_01")
         self.assertEqual(r["monthlyAiInsight"]["suggestedWindow"], "20:00-21:00 平段")
-        self.assertEqual(r["monthlyAiInsight"]["potentialMonthlySavingYuan"], 0)
+        self.assertEqual(r["monthlyAiInsight"]["potentialMonthlySavingYuan"], 30.18)
 
     def test_v4_assistant_intents_and_limits(self):
         for value in ("", "  ", "找" * 121, False, 2, [], None):

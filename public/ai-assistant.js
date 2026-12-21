@@ -8,6 +8,10 @@ const aiUI = (() => {
   const kinds = {fast:"快充",slow:"慢充",any:"均可"};
   const promptKey = () => "suikai_habits_" + car.user.id;
 
+  function deferHabits() {
+    if (!car.data.habitProfile.completed && !sessionStorage.getItem(promptKey()))
+      sessionStorage.setItem(promptKey(),"deferred");
+  }
   function promptHabits() {
     if (car.data.habitProfile.completed || sessionStorage.getItem(promptKey())) return;
     sessionStorage.setItem(promptKey(),"shown");
@@ -25,6 +29,7 @@ const aiUI = (() => {
   }
   function habits() {
     if (!car.data) return account();
+    sessionStorage.setItem(promptKey(),"shown");
     const h = car.data.habitProfile;
     const choices = (name,items,multi=false) => `<div class="facility-list">
       ${Object.entries(items).map(([v,t]) => `<label><input type="${multi?"checkbox":"radio"}" name="${name}"
@@ -65,24 +70,39 @@ const aiUI = (() => {
     const title = r?.stationName || guest?.name || "暂无空闲推荐";
     const hint = r ? `${r.recommendedTimeWindow} · ${kinds[r.recommendedChargeType]}现价 ${money(r.unitPrice)}/度` :
       guest ? `现在免排队 · 空闲 ${guest.freeTotalGuns} 枪 · ${money(guest.idlePrice)}/度起` : "稍后再看看";
-    paint($("#recommendation"),`<div class="between ai-strip">
+    const deferred = car.data && !car.data.habitProfile.completed && sessionStorage.getItem(promptKey()) === "deferred";
+    paint($("#recommendation"),`<div class="ai-strip"><div class="between">
       <div><b>${icon("spark")} AI 错峰 · ${escapeHtml(title)}</b><small>${escapeHtml(hint)}</small></div>
-      <div>${id ? button("station","去这里",id,"primary") : ""}${button("habits","习惯设置","","text-link")}</div></div>`);
+      <div>${id ? button("station","去这里",id,"primary") : ""}${button("habits","习惯设置","","text-link")}</div></div>
+      ${deferred ? '<small>有空时可填写习惯设置，让推荐更贴合日常行程。</small>' : ""}
+      ${r ? evidence(r.dataBasis,true) : ""}</div>`);
+  }
+  function evidence(basis, compact=false) {
+    const chips = basis.map(text => `<span>${escapeHtml(text)}</span>`);
+    if (!compact) return `<div class="ai-basis">${chips.join("")}</div>`;
+    const featured = [], more = [];
+    basis.forEach((text,i) => (/本人|问卷|本站负载/.test(text) ? featured : more).push(chips[i]));
+    return `<div class="ai-basis">${featured.join("")}</div><details class="ai-detail"><summary>更多计算依据</summary>
+      <div class="ai-basis">${more.join("")}</div></details>`;
   }
   function peakTag(s) {
     const p = s.peakForecast;
-    if (!p || p.level === "low") return "";
-    return tag((p.isPeakNow ? "当前高峰 " : "预计高峰 ") + p.peakWindows.join(" / "),"gold peak-tag");
+    if (s.guide?.isOpen === false || s.management?.isOpen === false) return tag("未营业","tier-closed");
+    if (s.totalGuns === s.faultGuns) return tag("全部检修中","tier-closed");
+    const times = p.peakWindows.join(" / ");
+    const state = s.queueCount ? "排 " + s.queueCount + " 车" : s.freeTotalGuns ? "余位紧张" : "满枪";
+    const text = {high:[times,state].filter(Boolean).join(" · "),medium:"余位适中 · "+times+" 较忙",low:"空闲充足 · 随到随充"};
+    return tag(text[p.level],"peak-tag tier-" + p.level);
   }
   function diversion(s) {
     const p = s.peakForecast;
-    if (!s.queueCount && p.level === "low") return "";
-    return `<div class="peak-note">${peakTag(s)}<div class="between"><span>${escapeHtml(p.diversionTip)}</span>
+    if (!s.guide.isOpen || p.level === "low") return peakTag(s);
+    return `${peakTag(s)}<div class="peak-note"><div class="between"><span>${escapeHtml(p.diversionTip)}</span>
       ${p.diversionStationId ? button("station","换一站",p.diversionStationId) : ""}</div></div>`;
   }
   function monthly(insight) {
     return `<section class="ai-note"><b>${icon("spark")} AI 省钱诊断 · ${escapeHtml(insight.headline)}</b>
-      <div>${escapeHtml(insight.summary)}</div></section>`;
+      <div>${escapeHtml(insight.summary)}</div>${evidence(insight.dataBasis)}</section>`;
   }
 
   let recognition;
@@ -164,51 +184,125 @@ const aiUI = (() => {
     return `<div class="ai-note"><b>${icon("spark")} AI 诊断 · ${d.category}</b>
       <div>疑似部位 · ${d.suspectedPart}　建议备件 · ${d.spareParts}</div>预防提示 · ${d.preventiveTip}</div>`;
   }
-  function report({insights:r,roleView}) {
+  function proportion(n,total,label,color="mint") {
+    if (!total) return "—";
+    const pct = Math.round(100*n/total);
+    return `<div class="ai-share ${color}"><b>${label} · ${pct}%</b>
+      <span aria-hidden="true"><i style="width:${pct}%"></i></span></div>`;
+  }
+  function occupancy(s,kind) {
+    const guns = s.guns.filter(g => !kind || g.type === kind);
+    if (!guns.length) return "无慢充";
+    const valid = guns.filter(g => g.status !== "fault").length;
+    const busy = guns.filter(g => g.status === "charging").length;
+    return valid ? proportion(busy,valid,busy+"/"+valid,busy/valid >= .8 ? "coral" :
+      busy/valid >= .35 ? "amber" : "mint") : tag("全部检修","red");
+  }
+  function behavior(stats,h,byId) {
+    const areas = {}, times = {"早上":{}, "中午":{}, "傍晚":{}, "夜间":{}, "其他时段":{}};
+    function add(group,r) {
+      group.count = (group.count || 0) + r.orderCount;
+      group.units = (group.units || 0) + Math.round(r.kwh*100);
+    }
+    for (const r of stats.stations) add(areas[byId.get(r.stationId).district] ??= {},r);
+    for (const [hour,r] of Object.entries(stats.byHour)) {
+      const t = +hour;
+      add(times[t<7 || t>=22 ? "夜间" : t<11 ? "早上" : t<15 ? "中午" :
+        t>=17 && t<21 ? "傍晚" : "其他时段"],r);
+    }
+    const total = stats.totals.orderCount, replies = h.completedCount;
+    const survey = n => proportion(n,replies,n+" 人","sky");
+    const rows = (name,data,answers) => Object.entries(data).map(([key,{count=0,units=0}]) => [
+      name,key,proportion(count,total,count+" 笔"),count ? (units/100/count).toFixed(2)+" 度" : "—",
+      key==="其他时段" ? "—" : survey(answers[key] || 0)
+    ]);
+    const sorted = Object.fromEntries(Object.entries(areas).sort((a,b) => b[1].count-a[1].count));
+    const avg = total ? (stats.totals.kwh/total).toFixed(2) : "—";
+    const labels = {早上:"早上 07–11",中午:"中午 11–15",傍晚:"傍晚 17–21",夜间:"夜间 22–07"};
+    const distribution = [...rows("充电区",sorted,h.districts),...rows("结算时段",times,h.usualTimeSlot)];
+    for (const row of distribution) row[1] = labels[row[1]] || row[1];
+    const extra = [["充电偏好",h.priority],["常用枪型",h.preferredChargeType],["单次电量",h.usualKwh]]
+      .flatMap(([title,obj]) => Object.entries(obj).map(([key,n]) => [title,key+(title==="单次电量"?" 度":""),survey(n)]));
+    return `<div class="ai-caption">全网结算 ${total} 笔 · 平均每次 ${avg} 度 · 问卷 ${replies} 份</div>
+      <small>订单按结算时间分组。问卷按填写人数计算，常去区域可多选。${replies ? "" : "暂无问卷，提交后显示对比。"}</small>` +
+      table(["统计项","区域或时间","订单占比","单次平均电量","问卷占比"],distribution) +
+      (replies ? table(["问卷项目","车主选择","人数占比"],extra) : "");
+  }
+  function report({insights:r,roleView,stations,clearingLedger}) {
     if (!r) return empty("正在汇总场站数据…");
-    const ops = roleView === "ops";
+    const ops = roleView === "ops", stats = r.summaryDoc.statsJson;
+    const byId = new Map(stations.map(s => [s.id,s]));
+    const rows = new Map(stats.stations.map(s => [s.stationId,s]));
+    const recent = new Map(stations.map(s => [s.id,{orderCount:0,kwh:0}]));
+    if (!ops) {
+      const today = Date.parse(r.summaryDoc.updatedAt.slice(0,10));
+      for (const order of clearingLedger.records) {
+        if (today - Date.parse(order.settledAt.slice(0,10)) >= 30*86400000) continue;
+        const row = recent.get(order.stationId);
+        row.orderCount++;
+        row.kwh += order.kwh;
+      }
+    }
     const card = (title,body) => `<article class="card ai-report"><h3>${title}</h3>${body}</article>`;
-    const busy = r.peakPredictions.filter(p => p.level !== "low")
-      .sort((a,b) => b.predictedQueueCars - a.predictedQueueCars);
+    const tip = text => `<div class="tip">${escapeHtml(text)}</div>`;
+    const levels = {high:"拥堵",medium:"适中",low:"空闲"};
+    const all = [...r.peakPredictions].sort((a,b) => Object.keys(levels).indexOf(a.level) -
+      Object.keys(levels).indexOf(b.level) || b.predictedQueueCars-a.predictedQueueCars);
+    const heat = row => `<b>${row.orderCount} 笔</b><small>${row.kwh.toFixed(1)} 度</small>`;
+    const metrics = [...Object.entries(levels).map(([key,title]) =>
+      [title+"场站",all.filter(s => s.level===key).length+" 站","tier-"+key]),
+      ["当前排队",stats.totalQueuingCars+" 车",""],["待办工单",stats.openWorkOrderCount+" 单",""]];
     const sections = [`<article class="card stack ai-report brief">
       <div class="between wrap"><h3>${icon("spark")} ${ops ? "巡检" : "运营"}简报</h3>
         <div class="row wrap doc-tools">${button("document","查看汇总文档")}
           ${button("exportStats","下载 Markdown 文档","md")}${button("exportStats","导出 JSON 数据","json")}</div></div>
+      <div class="ai-metrics">${metrics.map(([title,value,color]) =>
+        `<div class="${color}">${title}<strong>${value}</strong></div>`).join("")}</div>
       <div>${escapeHtml(r.briefing)}</div><small>${r.summaryDoc.updatedAt} 更新 · 每分钟刷新
         ${r.llmStatus ? " · " + (r.llmStatus.configured ? escapeHtml(r.llmStatus.label) : "内置智能统计分析引擎") : ""}</small></article>`];
-    sections.push(card(ops ? "车流繁忙预警" : "高峰预测与分流",busy.length ?
-      table(["场站","预计高峰","预计排队",...(ops ? [] : ["分流建议"]),"操作"],busy.map(p => [
-        shortName(p.stationId) + " " + tag(p.level === "high" ? "高" : "中","gold"),
-        p.peakWindows.join("<br>"),"<b>" + p.predictedQueueCars + " 车</b>",
-        ...(ops ? [] : [`<div class="tip">${escapeHtml(p.diversionTip)}
-          ${p.diversionStationId ? button("locateStation","查看分流站",p.diversionStationId,"text-link") : ""}</div>`]),
-        button("locateStation","定位场站",p.stationId)])) : empty("当前车流平稳")));
-    if (r.pricingAdvice) {
-      sections.push(card("平谷调价建议",`<small>快充服务费适用于所有时段，带入后请核对再保存。</small>` +
-        (r.pricingAdvice.map(a => `<div class="item between wrap">
-          <div><b>${a.stationName}</b> · 快充服务费 ${money(a.currentFastServicePrice)} → <b class="mint">${money(a.suggestedFastServicePrice)}/度</b>
-          <small>${a.reason}</small></div>${button("aiPrice","去调价",a.stationId)}</div>`).join("") || empty("暂不建议调价"))));
-      sections.push(card("评价痛点",r.reviewInsights.map(a => `<div class="item between wrap">
-        <div><b>${a.stationName}</b> · ${a.topic}反馈 ${a.count} 条<small>${a.action}</small></div>
-        ${button("manageReviews","管理评价",a.stationId)}</div>`).join("") || empty("暂无集中反馈")));
+    sections.push(card("场站忙闲预测与分流",'<small>占用率按在充枪数与可用枪口总数计算，排除故障枪。'+
+      (ops ? "" : "近期热度按近 30 天已结算订单统计。")+'</small>' +
+      table(["场站","忙闲档位","枪口占用率",...(ops ? [] : ["近期订单热度"]),"预计繁忙时段","分流与调度建议","操作"],
+        all.map(p => {
+          const id = p.stationId, s = byId.get(id);
+          const advice = s.faultGuns ? "优先检修故障枪，疏导现场车辆" : p.level==="high" ?
+            "安排人员引导排队，提示车辆分流" : p.level==="medium" ? "提前巡视车位，保持通道畅通" : "可引导周边车辆到站";
+          return [shortName(id),tag(levels[p.level],"tier-"+p.level),occupancy(s),...(ops ? [] : [heat(recent.get(id))]),
+            p.level==="low" ? "暂无明显繁忙" : p.peakWindows.join("<br>"),tip(ops ? advice : p.diversionTip),
+            `<div class="ai-actions">${button("locateStation","定位场站",id)}
+              ${p.diversionStationId ? button("locateStation","查看分流站",p.diversionStationId,"text-link") : ""}</div>`];
+        }))));
+    if (!ops && r.deploymentAdvice) {
+      const colors = {"优先修故障枪":"tier-high","建议增设快充":"tier-medium","慢充改快充":"blue","维持并平谷引流":"tier-low"};
+      sections.push(card("加桩位置与快慢充配比建议",table(
+        ["场站","快充占用","慢充占用","订单与排队负荷","建议决策","易懂依据"],r.deploymentAdvice.map(a => {
+          const s = byId.get(a.stationId), row = rows.get(s.id);
+          return [shortName(s.id),occupancy(s,"fast"),occupancy(s,"slow"),
+            row.orderCount+" 笔 · 排 "+row.queueCount+" 车",tag(a.action,colors[a.action]),tip(a.reason)];
+        }))));
+    }
+    if (!ops && r.pricingAdvice) {
+      sections.push(card("平谷服务费调价建议",`<small>快充服务费适用于所有时段，带入后请核对再保存。</small>` +
+        (r.pricingAdvice.length ? table(["场站","当前空闲","历史热度","原服务费 → 建议服务费","预期效果","操作"],
+          r.pricingAdvice.map(a => [shortName(a.stationId),byId.get(a.stationId).freeFastGuns+" 把快充枪",heat(rows.get(a.stationId)),
+            `${money(a.currentFastServicePrice)} → <b class="mint">${money(a.suggestedFastServicePrice)}/度</b>`,
+            tip(a.reason),button("aiPrice","去调价",a.stationId)])) : empty("暂不建议调价"))));
+      sections.push(card("车主评价痛点",r.reviewInsights.length ?
+        table(["场站","主要痛点","反馈条数占本站评价比例","改进建议","操作"],r.reviewInsights.map(a => {
+          const total = Object.values(rows.get(a.stationId).ratings).reduce((n,v) => n+v,0);
+          return [shortName(a.stationId),tag(a.topic,"tier-medium"),proportion(a.count,total,a.count+"/"+total+" 条","amber"),
+            tip(a.action),button("manageReviews","管理评价",a.stationId)];
+        })) : empty("暂无集中反馈")));
     }
     if (r.faultReport) {
-      sections.push(card("故障类型与位置 · 定时巡检报告",`<div class="fault-grid">${r.faultReport.map(g =>
-        `<div class="ai-note"><div class="between"><b>${g.category}</b><strong>${g.count} 次</strong></div>
-          ${g.locations.map(l => `<div>${l.location} · ${l.count} 次</div>`).join("")}
-          <small>建议备件 · ${g.spareParts}</small><small>${g.preventiveTip}</small></div>`).join("")}</div>`));
+      const total = r.faultReport.reduce((sum,g) => sum+g.count,0);
+      sections.push(card("故障类型与多发位置统计",total ?
+        table(["故障类型","发生次数","故障场站与枪口位置","疑似部位","建议备件","预防措施"],r.faultReport.map(g => [
+          tag(g.category,"tier-high"),proportion(g.count,total,g.count+" 次","coral"),
+          g.locations.map(l => tip(l.location+" × "+l.count)).join(""),g.suspectedPart,g.spareParts,tip(g.preventiveTip)
+        ])) : empty("暂无故障记录")));
     }
-    if (r.habitStats) {
-      const h = r.habitStats;
-      const counts = obj => Object.entries(obj).map(([k,n]) => k+" "+n+" 人").join(" · ");
-      sections.push(card("车主充电习惯 · " + h.completedCount + " 份问卷",h.completedCount ?
-        [h.districts,h.usualTimeSlot,h.priority,h.preferredChargeType].map(obj => `<div>${counts(obj)}</div>`).join("") :
-        "<small>车主提交问卷后会在此汇总。</small>"));
-    }
-    if (r.deploymentAdvice) {
-      sections.push(card("加桩位置与快慢充配比",r.deploymentAdvice.map(a =>
-        `<div class="item between wrap"><b>${a.stationName}</b><div>${a.action}<small>${a.reason}</small></div></div>`).join("")));
-    }
+    if (roleView==="hq_admin") sections.push(card("车主充电行为与问卷联合统计",behavior(stats,r.habitStats,byId)));
     return sections.join("");
   }
   function suggestPrice(id) {
@@ -242,6 +336,6 @@ const aiUI = (() => {
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href),10000);
   }
-  return {promptHabits,skipHabits,habitCard,habits,saveHabits,recommend,peakTag,diversion,monthly,
+  return {promptHabits,deferHabits,skipHabits,habitCard,habits,saveHabits,recommend,peakTag,diversion,monthly,
     openAssistant,listen,stopListening,ask,diagnosis,report,suggestPrice,previewDoc,download};
 })();

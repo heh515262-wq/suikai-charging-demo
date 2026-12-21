@@ -52,6 +52,7 @@ const icon = name => `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><
 $$("[data-icon]").forEach(el => el.innerHTML = icon(el.dataset.icon));
 const tag = (text, color = "") => `<span class="tag ${color}">${text}</span>`;
 const actionIcons = {
+  navigate:"pin",route:"map",endRoute:"close",copyEntrance:"receipt",
   habits:"settings",skipHabits:"close",ask:"search",example:"mic",draft:"spark",aiPrice:"settings",
   locateStation:"pin",document:"receipt",exportStats:"download",amount:"bolt",listen:"mic",find:"map",
   editGuide:"photo", manageReviews:"star", reply:"back", refreshReviews:"refresh", removePhoto:"close",
@@ -225,7 +226,11 @@ function login(p, username, password) {
     await readPortal(p, true);
     if (resume && p.data) {
       const gun = await api("/api/scan?code=" + encodeURIComponent(resume));
-      if (current() && p.token === result.token) confirmGun(gun);
+      if (current() && p.token === result.token) {
+        aiUI.deferHabits();
+        confirmGun(gun);
+        aiUI.recommend();
+      }
     } else if (p === car && p.data && current()) {
       aiUI.promptHabits();
     }
@@ -264,6 +269,7 @@ function submit(p, path, body, onSuccess) {
     if (!current() || token !== p.token) return;
     close(p);
     if (result.user) p.user = result.user;
+    if (path === "/api/customer/habits") ent.nextReport = 0;
     if (result.order && p === car) p.data.activeOrder = result.order.status === "charging" ? result.order : null;
     await Promise.all([readPortal(p, true), readPortal(p === car ? ent : car), loadStations()]);
     if (token === p.token) onSuccess?.(result);
@@ -304,6 +310,22 @@ function project({lat,lng}) {
 }
 const clamp = (v, low, high) => Math.max(low, Math.min(high, v));
 const position = [476,181]; // 天河模拟位置
+// 按离线地图道路选取转折点，起点和终点随地图投影统一换算。
+const routeBends = {
+  st_01:[[476,173],[417,178],[420,232]],
+  st_02:[[476,173],[417,178],[421,279],[418,293]],
+  st_03:[[476,173],[417,178]],
+  st_04:[[495,171],[543,158],[551,215],[548,258],[501,345]],
+  st_05:[[417,178],[248,167],[208,164],[226,213],[235,320],[228,347]],
+  st_06:[[417,178],[248,167],[203,153],[197,128]],
+  st_07:[[417,178],[421,279],[416,316],[398,341],[359,384],[351,404],[371,432],[426,481]],
+  st_08:[[417,178],[248,167],[208,164],[226,213],[230,270]],
+  st_09:[[417,178],[248,167],[203,153],[154,137],[126,117],[126,199],[124,255],[131,300]],
+  st_10:[[417,178],[248,167],[203,153],[196,124],[210,93],[239,72]],
+  st_11:[[496,171],[547,156],[602,128],[723,106]],
+  st_12:[[417,178],[248,167],[208,164],[226,213],[235,320],[212,407],[209,448],[231,508]]
+};
+const driveTime = s => Math.ceil(s.distanceKm * 60 / 30);
 // 窄屏下相邻站的双行标记会相交，沿重叠较小的方向各让一半。
 function separatePins(items, width, height) {
   for (let pass = 0; pass < 4; pass++) {
@@ -328,7 +350,7 @@ function priceText(s) {
     (s.slowPricing ? " · 慢 " + money(s.slowPricing.totalPrice) : "") + "/度";
 }
 function priceSummary(s) {
-  return `<span class="price-summary">${tag(s.periodLabel)}<b>${priceText(s)}</b></span>`;
+  return `<span class="price-summary"><b>${priceText(s)}</b><small class="tariff-span">${s.currentTimeRange} 电价</small></span>`;
 }
 function gunCounts(s) {
   const fast = `${s.freeFastGuns}/${s.totalFastGuns}`;
@@ -344,7 +366,10 @@ function createMap(p, root) {
   root.append($("#city-map").content.cloneNode(true));
   const frame = $(".map-frame",root), pane = $(".map-window",frame), world = $(".world",pane);
   const pins = $(".pins",pane), card = $(".map-card",frame);
-  if (customer) pane.insertAdjacentHTML("beforeend", '<span class="gun-key">空闲 / 总数</span>');
+  if (customer) pane.insertAdjacentHTML("beforeend", `<span class="gun-key"><b>绿空闲</b> · <b>橙适中</b> · <b>红拥堵</b>（空闲/总数）</span>
+    <div class="route-bar" hidden></div>`);
+  const routeBar = $(".route-bar",pane);
+  let destination;
   const pattern = $("pattern",world);
   pattern.id = p.name + "-streets";
   $(".blocks",world).setAttribute("fill", "url(#" + pattern.id + ")");
@@ -373,7 +398,7 @@ function createMap(p, root) {
     const faults = s.guns.filter(g => g.status === "fault");
     paint(card, head + aiUI.peakTag(s) + (customer ?
       `<small>${s.address}</small><b>${gunCounts(s).text}</b>
-        <div class="between wrap">${priceSummary(s)}<span>${s.guide?.isOpen === false ? s.guide.hours : "排队 " + s.queueCount + " 车"}</span></div>
+        <div class="between wrap">${priceSummary(s)}${s.guide.isOpen ? "" : s.guide.hours}</div>
         ${button("station","查看场站",s.id,"primary")}` :
       `<div class="row wrap"><b class="health ${s.healthStatus}">${healthLabels[s.healthStatus]}</b>
         ${s.loadPercent == null ? "在充 "+s.chargingGuns+" 枪" :
@@ -382,12 +407,25 @@ function createMap(p, root) {
           "无故障枪 · 排队 " + s.queueCount + " 车"}</div>
         ${button("diagnose",ent.data.roleView === "merchant" ? "查看站内枪口" : "处理工单",s.id,"primary")}`));
   }
-  function draw() {
+  function routePoints() {
+    return [position,...routeBends[destination.id],project(destination)];
+  }
+  function draw(fit=false) {
     w = pane.clientWidth;
     h = pane.clientHeight;
     if (!w || !h) return;
-    sx = Math.min(w * (customer ? .98 : 1.08), h * 2.1) / 800 * zoom;
-    sy = Math.min(h, w * 1.16) / 560 * zoom;
+    const ux = Math.min(w * (customer ? .98 : 1.08), h * 2.1) / 800;
+    const uy = Math.min(h, w * 1.16) / 560;
+    if (destination && fit === true) {
+      const points = routePoints();
+      const xs = points.map(pt => pt[0]), ys = points.map(pt => pt[1]);
+      const x1 = Math.min(...xs), x2 = Math.max(...xs), y1 = Math.min(...ys), y2 = Math.max(...ys);
+      zoom = clamp(Math.min((w-86)/((x2-x1)*ux),(h-130)/((y2-y1)*uy)),.6,4);
+      dx = (400-(x1+x2)/2)*ux*zoom;
+      dy = (280-(y1+y2)/2)*uy*zoom-10;
+    }
+    sx = ux * zoom;
+    sy = uy * zoom;
     dx = clamp(dx,-365*sx,365*sx);
     // 南侧站点也需要在详情卡上方留出可见区域。
     dy = clamp(dy,-245*sy-card.offsetHeight/2,245*sy);
@@ -400,11 +438,11 @@ function createMap(p, root) {
     const pinWidth = customer ? 44 : size, pinHeight = customer ? 34 : size;
     pins.style.setProperty("--pin-width",pinWidth+"px");
     pins.style.setProperty("--dot",pinHeight+"px");
-    const items = rows.map(s => {
+    const items = (destination ? [destination] : rows).map(s => {
       const [x,y] = projectScreen(project(s));
       const active = selected === s.id;
       const closed = customer && s.guide?.isOpen === false;
-      const state = customer ? (closed ? "closed" : s.freeTotalGuns ? "normal" : "queuing") : s.healthStatus;
+      const state = customer ? (closed || s.faultGuns === s.totalGuns ? "closed" : s.peakForecast.level) : s.healthStatus;
       const guns = customer && gunCounts(s);
       const count = closed ? (s.guide.mode === "paused" ? "<span>暂停</span><span>营业</span>" :
         "<span>休息中</span><span>" + s.guide.hours.slice(0,5) + " 开</span>") :
@@ -412,21 +450,26 @@ function createMap(p, root) {
       const info = customer ? priceText(s) :
         state === "fault" ? `故障 ${s.faultGuns} 枪` : healthLabels[state] +
           (s.loadPercent == null ? ` · 闲 ${s.freeTotalGuns} 枪` : " " + s.loadPercent + "%");
-      const name = shortName(s.id) + (customer ? " · " + s.periodLabel : "");
+      const name = shortName(s.id);
       const title = closed ? `${s.name} · 休息中 · ${s.guide.hours}` :
-        customer ? `${s.name} · ${guns.text} · 排队 ${s.queueCount} 车 · ${s.periodLabel} · ${info}` : `${s.name} · ${info}`;
+        customer ? `${s.name} · ${guns.text} · 排队 ${s.queueCount} 车 · ${s.currentTimeRange} 电价 · ${info}` : `${s.name} · ${info}`;
       return {s,x,y,active,state,count,info,name,title};
     });
-    if (customer) separatePins(items,pinWidth,pinHeight);
+    if (customer && !destination) {
+      for (const item of items) {
+        if (item.x < 210 && item.y > 0 && item.y < 48) item.y = 48;
+      }
+      separatePins(items,pinWidth,pinHeight);
+    }
     // 气泡优先向留白处展开，避让邻站点和已放置的标签。
     const occupied = items.map(({x,y}) => [x-pinWidth/2,y-pinHeight/2,pinWidth,pinHeight]);
-    if (customer) occupied.push([0,0,74,30]);
+    if (customer) occupied.push([0,0,196,30]);
     const [locX,locY] = projectScreen(position);
-    const located = customer && car.data?.settings.locationGranted;
+    const located = customer && (destination || car.data?.settings.locationGranted);
     if (located) occupied.push([locX-10,locY-10,20,20]);
     const html = items.sort((a,b) => b.active-a.active).map(({s,x,y,active,state,count,info,name,title}) => {
       let label = "";
-      if (active || (zoom >= 1.35 && x >= 0 && x <= w && y >= 0 && y <= h)) {
+      if (!destination && (active || (zoom >= 1.35 && x >= 0 && x <= w && y >= 0 && y <= h))) {
         const width = customer ? 160 : 106, height = 39, gap = pinWidth/2+4;
         const sides = [[x+gap,y-20],[x-width-gap,y-20],[x-width/2,y-height-gap],[x-width/2,y+gap]];
         for (const shift of [14,-14,28,-28]) {
@@ -450,11 +493,13 @@ function createMap(p, root) {
         style="left:${x}px;top:${y}px" title="${title}" aria-label="${title}">
         <span class="dot">${count}</span>${label}</button>`;
     }).join("");
-    paint(pins,html + (located ?
+    const route = destination ? `<svg class="route-line" aria-label="从我的位置到${destination.name}的示意路线">
+      <polyline points="${routePoints().map(projectScreen).join(" ")}"/></svg>` : "";
+    paint(pins,route + html + (located ?
       `<i class="location" style="left:${locX}px;top:${locY}px" title="我的位置 · 天河区"></i>` : ""));
   }
   function scale(next,x=w/2,y=h/2) {
-    next = clamp(next,1,4);
+    next = clamp(next,destination ? .6 : 1,4);
     dx = x-w/2 - (x-w/2-dx) * next/zoom;
     dy = y-h/2 - (y-h/2-dy) * next/zoom;
     zoom = next;
@@ -470,7 +515,15 @@ function createMap(p, root) {
     dx = dy = 0;
     selected = null;
     detail(null);
-    draw();
+    draw(true);
+  }
+  function navigate(s) {
+    destination = s;
+    routeBar.hidden = !s;
+    paint(routeBar,s ? `<div><b>我的位置 → ${shortName(s.id)}</b>
+      <small>示意路线 · ${s.distanceKm} km · 约 ${driveTime(s)} 分钟</small></div>
+      ${button("endRoute","结束导航")}` : "");
+    reset();
   }
   function expand(on) {
     frame.classList.toggle("expanded",on);
@@ -480,7 +533,8 @@ function createMap(p, root) {
   }
   function update(list) {
     rows = list;
-    if (!list.length) paint(pins, "");
+    if (destination) destination = stations.find(s => s.id === destination.id) || destination;
+    if (!list.length && !destination) paint(pins, "");
     const setting = customer ? car.data?.settings.defaultMapStyle : "standard";
     if (preferred !== setting || !style) {
       preferred = setting;
@@ -508,6 +562,7 @@ function createMap(p, root) {
         return center(position);
       case "dismiss": selected = null; detail(null); return draw();
       case "select": {
+        if (destination) return stationSheet(destination.id);
         const s = rows.find(s => s.id === id);
         if (!s) return;
         if (!customer && !expanded()) $("#overview").scrollTop = 0;
@@ -534,15 +589,16 @@ function createMap(p, root) {
     draw();
   };
   pane.onlostpointercapture = () => drag = null;
-  const observer = new ResizeObserver(draw);
+  const observer = new ResizeObserver(() => draw(true));
   observer.observe(pane);
   update([]);
   function clearCache() {
+    if (customer) navigate(null);
     style = preferred || "standard";
     controls();
     reset();
   }
-  return {update,action,expand,reset,clearCache};
+  return {update,action,expand,reset,clearCache,navigate};
 }
 car.map = createMap(car,$("#car-map"));
 let filter = "all", stations = [], stationSeq = 0, debounce;
@@ -566,9 +622,7 @@ async function loadStations() {
     paint($("#stations"), list.map(s => `<button class="station card stack" data-do="station" data-value="${s.id}">
       <div><h3>${icon("pin")}${s.name}</h3><small>${s.distanceKm} km · ${s.guide ? openingLabel(s.guide) + " · " : ""}${s.address}</small></div>
       ${priceSummary(s)}
-      <div class="row wrap">${aiUI.peakTag(s)}${tag("快充 " + s.freeFastGuns + "/" + s.totalFastGuns)}
-      ${s.totalSlowGuns ? tag("慢充 " + s.freeSlowGuns + "/" + s.totalSlowGuns, "blue") : ""}
-      ${s.freeTotalGuns ? "" : tag(`排 ${s.queueCount} 车 · ${s.estimatedWaitMinutes} 分钟`, "gold")}
+      <div class="row wrap">${aiUI.peakTag(s)}<small>${gunCounts(s).text}</small>
       <small>${s.parkingRule}</small><span class="station-more">详情 ${icon("arrow")}</span></div></button>`).join("") || empty("未找到场站"));
     if (car.dialog === "station" && !car.busy) stationSheet(car.stationId, true);
     if (car.dialog === "guide") {
@@ -735,6 +789,35 @@ function liveTariff(prices, selected) {
     ${tariffTable(current)}
   </section>`;
 }
+function navigationSheet(s) {
+  const url = `https://uri.amap.com/marker?position=${s.lng},${s.lat}&name=${encodeURIComponent(s.name)}`;
+  sheet(car,"navigation","导航与入场指引",`<div class="stack navigation">
+    <div><h3>${s.name}</h3><small>${s.address}</small></div>
+    <div class="between"><b>${icon("clock")} ${s.distanceKm} km · 驾车约 ${driveTime(s)} 分钟</b>${openingLabel(s.guide)}</div>
+    <div class="ai-note"><b>${icon("pin")} 入口路线</b><div>${escapeHtml(s.guide.entrance)}</div></div>
+    <div>${icon("parking")} ${s.parkingRule}</div>
+    ${button("route","在站内地图查看路线",s.id,"primary")}
+    <small>从天河模拟位置出发，按时速 30 公里估算。实际驾车请以地图导航为准。</small>
+    <a href="${url}" target="_blank" rel="noopener">${icon("map")} 高德地图导航</a>
+    ${button("copyEntrance","复制地址与入口",s.id)}</div>`,goBack("station",s.id));
+}
+async function copyEntrance(s) {
+  const text = `${s.name}\n${s.address}\n入口指引 · ${s.guide.entrance}`;
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    if (car.dialog !== "navigation" || car.stationId !== s.id) return;
+    const field = document.createElement("textarea");
+    field.value = text;
+    $(".navigation",car.root).append(field);
+    field.select();
+    let copied = false;
+    try { copied = document.execCommand("copy"); } catch {}
+    if (!copied) return toast(car,"浏览器未允许复制，请长按选中文本复制");
+    field.remove();
+  }
+  toast(car,"已复制地址与入口");
+}
 function stationSheet(id, refresh = false) {
   const s = stations.find(item => item.id === id);
   if (!s) return;
@@ -746,14 +829,15 @@ function stationSheet(id, refresh = false) {
   const details = $("#station-detail");
   const own = car.data?.activeQueue?.stationId === id;
   const closed = s.guide?.isOpen === false;
-  paint(details, `<small>${s.address}</small>
+  paint(details, `<div class="between station-address"><small>${s.distanceKm} km · ${s.address}</small>
+      ${button("navigate","导航到这里",id,"primary")}</div>
     ${aiUI.diversion(s)}
     ${liveTariff([s.fastPricing,s.slowPricing].filter(Boolean), car.tariffType)}
     ${stationLinks(s)}
     <div class="between"><h4>${icon("plug")} 站内枪口</h4>${tag(s.parkingRule, "blue")}</div>
     ${closed ? '<b class="notice">当前未营业，开放后可选枪或排队</b>' : ""}
     ${(!closed && !s.freeTotalGuns) || own ? `<div class="stack notice">
-      ${line("排队 " + s.queueCount + " 车", s.estimatedWaitMinutes + " 分钟")}
+      ${line("预计等候", s.estimatedWaitMinutes + " 分钟")}
       <div class="row wrap">${s.queueVehicles.map(v => tag(escapeHtml(v),"gold")).join("")}</div>
       ${button(own ? "cancel" : "join", own ? "取消排队" : "取号排队", id, "primary")}</div>` : ""}
     ${s.guns.map(g => `<div class="between wrap item gun-choice"><div><b>${g.label} · ${g.powerKw} kW</b>
@@ -1360,6 +1444,12 @@ function customerAction(action, value) {
     case "account": return account();
     case "loginGun": return account(value);
     case "station": return stationSheet(value);
+    case "navigate": return navigationSheet(stations.find(s => s.id === value));
+    case "copyEntrance": return copyEntrance(stations.find(s => s.id === value));
+    case "route":
+      customerTab("find");
+      return car.map.navigate(stations.find(s => s.id === value));
+    case "endRoute": return car.map.navigate(null);
     case "tariff":
       car.tariffType = value;
       return stationSheet(car.stationId, true);

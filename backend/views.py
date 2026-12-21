@@ -18,9 +18,9 @@ FINANCE = re.compile(
     r"\b(?:turnover|profit|margin|cost|loss|income|money|cash|payment|tax|invoice|discount|subsidy|coupon|tariff|quote|hkd|eur)\b|"
     r"[¥￥$€£₩₽元圆]|"
     r"分账|金额|余额|价格|电价|收费|费用|电费|服务费|停车费|手续费|占桩费|超时费|违约金|押金|账本|营收|营业额|交易额|成交额|销售额|"
-    r"收入|收益|盈利|利润|毛利|净利|亏损|损失|赔付|赔偿|补贴|返现|优惠|折扣|成本|报价|消费|回款|款项|钱款|账款|流水|"
+    r"收入|收益|盈利|利润|毛利|净利|亏损|损失|赔付|赔偿|补贴|返现|优惠|折扣|成本|报价|消费|回款|款项|钱款|账款|欠款|欠费|尾款|余款|补交|抵扣|赊账|挂账|流水|"
     r"财务|资金|收款|付款|结算|调价|计价|费率|转账|提现|清分|退款|充值|支付|冻结|预付|扣款|扣费|多扣|退差|退回|钱包|账单|发票|开票|税率|"
-    r"实扣|实收|实付|单价|总价|差价|块钱|毛钱|分钱|付了|花了|赚了|亏了|赔了|总计|合计|一共|总共|"
+    r"实扣|实收|实付|单价|总价|差价|原价|现价|均价|会员价|每度|/度|度电|块钱|毛钱|分钱|付了|花了|赚了|亏了|赔了|总计|合计|一共|总共|"
     rf"[{CN_DIGITS}\d]+\s*[块毛角分元圆钱币刀](?![钟析配类流开别支])|"
     r"\d+\.\d{1,2}",
     re.I,
@@ -37,6 +37,18 @@ POWER_TEXT = re.compile(
     rf"[{CN_DIGITS}]+\s*(?:V|A|W)\b",
     re.I,
 )
+
+
+PLATE_WHITELIST = re.compile(
+    r"^[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼港澳使领]"
+    r"[A-HJ-NP-Z][·•.\-\s]?[A-HJ-NP-Z0-9]{4,6}[挂学警港澳]?$"
+)
+
+
+def ops_plate(value):
+    if not value or not PLATE_WHITELIST.fullmatch(value):
+        return "已隐藏"
+    return ops_text(value)
 
 
 def ops_text(value, strict_numbers=False):
@@ -85,7 +97,7 @@ def station_view(station, hardware_only=False, current=None):
         fields = ("id", "name", "merchantId", "merchantName", "district", "address",
                   "distanceKm", "lat", "lng")
         result = {k: station[k] for k in fields}
-        result["queueVehicles"] = [ops_text(v) for v in station["queueVehicles"]]
+        result["queueVehicles"] = [ops_plate(v) for v in station["queueVehicles"]]
     else:
         current = current or current_period()
         fast_price = tariff(station, "fast", current)
@@ -123,7 +135,7 @@ def public_stations(state, mode, keyword):
     for row in rows:
         sid = row["id"]
         row["guide"] = guide(state.guides[sid], state.reviews[sid], state.review_versions[sid])
-    add_forecasts(rows)
+    add_forecasts(rows, state.records, state.guides)
     rows = [s for s in rows if any(keyword in s[key] for key in ("name", "district", "address"))]
     if mode == "no_queue":
         rows = [s for s in rows if s["freeTotalGuns"] and s["guide"]["isOpen"]]
@@ -190,7 +202,7 @@ def dashboard(state, user):
     result = dict(roleView=role, metrics=metrics, stations=stations, workOrders=jobs,
                   clearingLedger=None)
     if role == "ops":
-        add_forecasts(stations, hardware_only=True)
+        add_forecasts(stations, state.records, state.guides, hardware_only=True)
         result["workOrders"] = [ops_job(job) for job in jobs]
         return result
 
@@ -207,8 +219,8 @@ def dashboard(state, user):
                 gun["chargeSessionId"] = state.charge_sessions[gun["gunId"]]
                 gun["hasOrder"] = gun["chargeSessionId"] in state.orders
 
-    add_forecasts(stations)
     records = [r for r in state.records if r["stationId"] in visible]
+    add_forecasts(stations, records, state.guides)
     withdrawals = [w for w in state.withdrawals if role != "merchant" or w["merchantId"] == mid]
     metrics["orderCount"] = len(records)
     for s in stations:
